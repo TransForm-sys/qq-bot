@@ -21,20 +21,19 @@
 
 ```mermaid
 flowchart LR
-    A["好友发消息"] --> B["NTQQ 弹系统通知"]
-    B --> C["Windows 通知库<br/>wpndatabase.db"]
-    C --> D["recv-notify.ts<br/>轮询 + 解析 toast"]
-    D --> E["engine.ts<br/>白名单/限流/记忆/人设"]
-    E --> F["llm.ts<br/>DeepSeek / 任意 OpenAI 兼容端点"]
-    F --> G["send-ui.ts"]
-    G -->|"S26 协议直达开会话"| G1["ntqq-notification://openExternalWindow"]
-    G1 --> G2["S23 常驻执行器<br/>点击/清空/粘贴/回执/最小化"]
-    G2 --> H["QQ 窗口（最小化 → 恢复）"]
+    A["好友发消息"] --> B["NTQQ 系统通知"]
+    B --> C["通知库 wpndatabase.db"]
+    C --> D["recv-notify 解析 toast"]
+    D --> E["engine 白名单/限流/记忆/人设"]
+    E --> F["llm DeepSeek 或 OpenAI 兼容端点"]
+    F --> G["send-ui"]
+    G -->|S26 协议直达| G1["协议 openExternalWindow"]
+    G1 --> G2["S23 常驻执行器 点击/粘贴/回执"]
+    G2 --> H["QQ 窗口 最小化"]
     H --> A
-
-    F -.工具调用.-> S["websearch.ts<br/>cn.bing.com 结果页"]
-    C -.缩略图.-> I["recv-image-watch.ts<br/>Pic/Thumb 目录"]
-    I -.图片路径.-> F
+    F -.->|工具调用| S["websearch Bing 结果页"]
+    C -.->|缩略图| I["recv-image-watch Thumb 目录"]
+    I -.->|图片路径| F
 ```
 
 ### 接收：读通知，不读协议
