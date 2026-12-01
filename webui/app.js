@@ -496,6 +496,7 @@ function viewReply(view) {
   const q = r.quietHours || { enabled: false, start: "23:30", end: "08:00" };
   view.innerHTML = `
     <div class="card">
+<<<<<<< HEAD
       <div class="card-hd"><h3>账号与接收</h3><span class="sub">首次使用先填这里</span></div>
       <div class="panel-grid">
         <div class="field">
@@ -520,6 +521,8 @@ function viewReply(view) {
     </div>
 
     <div class="card">
+=======
+>>>>>>> f0cda20d2e6eec566c35c4e6fc6c46e3105ce6be
       <div class="card-hd"><h3>触发条件</h3><span class="sub">决定哪些消息会回</span></div>
       <div class="panel-grid">
         <div class="field">
@@ -660,6 +663,7 @@ function viewReply(view) {
       </div>
     </div>
 
+<<<<<<< HEAD
     <div class="card">
       <div class="card-hd"><h3>联网搜索</h3><span class="sub">模型自己决定查不查（function calling）</span></div>
       <div class="panel-grid">
@@ -713,6 +717,8 @@ function viewReply(view) {
       </div>
     </div>
 
+=======
+>>>>>>> f0cda20d2e6eec566c35c4e6fc6c46e3105ce6be
     <div class="row" style="margin-top:16px">
       <button class="btn primary" id="f-save">保存全部设置</button>
       <span class="small dim">保存后立即生效，不用重启</span>
@@ -738,6 +744,7 @@ function viewReply(view) {
   });
 
   $("#f-save").addEventListener("click", async () => {
+<<<<<<< HEAD
     const webuiPatch = {
       host: $("#f-webui-host").value.trim() || "127.0.0.1",
       port: Number($("#f-webui-port").value) || 8787
@@ -759,6 +766,11 @@ function viewReply(view) {
         maxCalls: Number($("#f-search-calls").value)
       },
       webui: webuiPatch,
+=======
+    const body = {
+      botName: $("#f-botname").value.trim(),
+      receive: $("#f-receive").value,
+>>>>>>> f0cda20d2e6eec566c35c4e6fc6c46e3105ce6be
       reply: {
         private: $("#f-private").checked,
         groups: $("#f-groups")

@@ -99,6 +99,7 @@ export function createEngine() {
     // 这样界面上看到的和对方收到的完全一致。
     async function deliver(target, evt, cfg, segments, reply) {
         const parts = plainParts(segments, reply);
+<<<<<<< HEAD
         // S26：优先用协议直达会话（省掉搜索/双击/验证）。群=2、私聊=1，peerUin 就是该会话 id。
         const openUrl = evt?.peerUin
             ? `ntqq-notification://externalCommand?subcmd=openExternalWindow;peerUin=${evt.peerUin};chatType=${evt.kind === "group" ? 2 : 1};windowName=MainWindow;scene=aio;`
@@ -106,6 +107,11 @@ export function createEngine() {
         for (let i = 0; i < parts.length; i++) {
             await typingDelay(parts[i], cfg);
             await send(target, parts[i], { openUrl });
+=======
+        for (let i = 0; i < parts.length; i++) {
+            await typingDelay(parts[i], cfg);
+            await send(target, parts[i]);
+>>>>>>> f0cda20d2e6eec566c35c4e6fc6c46e3105ce6be
             if (i < parts.length - 1) await sleep(320 + Math.random() * 380);
         }
         return parts;
@@ -219,10 +225,14 @@ export function createEngine() {
                     const prefix = evt.kind === "group" ? `${evt.senderName || "群友"}: ` : "";
                     // 措辞很重要：不写清"这是系统识别的"，模型会以为描述是对方手打的，
                     // 于是回出"你直接把画面转成文字了嘛"这种跑偏的话。
+<<<<<<< HEAD
                     // 保留配文：用户常"发图 + 一句话"（如 "[图片]总结一下图片内容"），
                     // 只去掉 [图片] 记号，剩下的配文接在描述后面，别丢。
                     const caption = String(evt.text || "").replace(/\[图片\]|\[图片消息\]|\[闪照\]/g, "").trim();
                     userLine = `${prefix}[图片]（系统识别到的画面，不是对方打的字：${desc}）${caption ? "；对方还说：" + caption : ""}`;
+=======
+                    userLine = `${prefix}[图片]（系统识别到的画面，不是对方打的字：${desc}）`;
+>>>>>>> f0cda20d2e6eec566c35c4e6fc6c46e3105ce6be
                     imageHandledAt.set(key, Date.now());
                     console.log(`[image] 已识别 ${path.basename(imgPath)}：${desc.slice(0, 60)}…`);
                     record({ dir: "recv-image", msgId: evt.msgId, file: path.basename(imgPath), desc: desc.slice(0, 200) });

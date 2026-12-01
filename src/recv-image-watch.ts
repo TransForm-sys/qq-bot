@@ -17,9 +17,12 @@ const BOOT_GRACE_MS = 120000; // 启动时补看最近 2 分钟的图（重启�
 const MIN_BYTES = 12 * 1024; // 太小的多半是表情/贴纸缩略，忽略
 const SETTLE_MS = 500; // 等 QQ 把文件写完
 const ORPHAN_MS = 45000; // 找不到会话身份时最多等这么久，超了就丢弃
+<<<<<<< HEAD
 // 给"通知通道"先认领的机会：图片通知往往带配文、且知道 peer，比本通道更准。
 // 8 秒内通知通道认走了（markSeen），本通道就不再碰；图不弹通知时才由本通道兜底。
 const GRACE_MS = 8000;
+=======
+>>>>>>> f0cda20d2e6eec566c35c4e6fc6c46e3105ce6be
 
 export function startImageWatcher(cfgLive, onEvent) {
     const startedAt = Date.now();
@@ -53,7 +56,10 @@ export function startImageWatcher(cfgLive, onEvent) {
                 if (now - row.mtime < SETTLE_MS) continue; // 可能还在写
                 if (row.mtime < startedAt - BOOT_GRACE_MS) continue;
                 if (row.size < MIN_BYTES) continue;
+<<<<<<< HEAD
                 if (now - row.mtime < GRACE_MS) continue; // 让通知通道先认领（它带配文、更准）
+=======
+>>>>>>> f0cda20d2e6eec566c35c4e6fc6c46e3105ce6be
                 if (isSeen(row.base)) continue;
 
                 // 优先用"最近的会话"；实在没有（比如对方只发图不说话、或者刚重启过很久）

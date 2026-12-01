@@ -11,11 +11,15 @@ import { fileURLToPath } from "node:url";
 import { store } from "./config.ts";
 import { runtime } from "./runtime.ts";
 import { readBmp, inkStats, diffPixels, blueRatio } from "./imgprobe.ts";
+<<<<<<< HEAD
 import { execRaw } from "./exec.ts";
+=======
+>>>>>>> f0cda20d2e6eec566c35c4e6fc6c46e3105ce6be
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const tools = path.join(root, "tools");
 
+<<<<<<< HEAD
 // 高频 UI 动作走常驻执行器（S23）；执行器不可用时自动回退到逐个 spawn 旧脚本，语义不变。
 function hotCmd(script, args) {
     const val = (k) => {
@@ -51,6 +55,9 @@ function hotCmd(script, args) {
 }
 
 function psSpawn(script, args, sta = false) {
+=======
+function ps(script, args, sta = false) {
+>>>>>>> f0cda20d2e6eec566c35c4e6fc6c46e3105ce6be
     return new Promise((resolve, reject) => {
         const a = ["-NoProfile", "-ExecutionPolicy", "Bypass"];
         if (sta) a.push("-STA");
@@ -65,6 +72,7 @@ function psSpawn(script, args, sta = false) {
     });
 }
 
+<<<<<<< HEAD
 function ps(script, args, sta = false) {
     const hot = hotCmd(script, args);
     if (!hot) return psSpawn(script, args, sta);
@@ -86,13 +94,20 @@ function ps(script, args, sta = false) {
 // 预热：bot 启动即拉起常驻执行器，第一条消息不背启动开销。
 execRaw("PING").catch(() => {});
 
+=======
+>>>>>>> f0cda20d2e6eec566c35c4e6fc6c46e3105ce6be
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // 窗口内比例坐标（基于 1178x914 实测）
 const R = {
     search: [0.14, 0.071],
     firstResult: [0.183, 0.17],
+<<<<<<< HEAD
     input: [0.594, 0.897]
+=======
+    input: [0.594, 0.897],
+    send: [0.9295, 0.964]
+>>>>>>> f0cda20d2e6eec566c35c4e6fc6c46e3105ce6be
 };
 
 // 输入区探测带（用于"文字到底进没进输入框"的判定）。
@@ -270,6 +285,7 @@ async function click(r, ratio, double = false) {
     await ps("ui-click.ps1", ["-X", String(x), "-Y", String(y), ...(double ? ["-Double"] : [])]);
 }
 
+<<<<<<< HEAD
 // 发送按钮改成「底边锚定」：取和 chatOpen 判定同一块 SEND_BTN 区域（蓝色发送按钮）的中心。
 // 9.9.37 VM(820x612) 实测：旧的固定比例 send=[0.9295,0.964] 会点低 ~8px 落空，
 // 文字留在输入框 -> SEND_UNCONFIRMED；从底边量像素则与窗口尺寸无关，且与"面板是否打开"用同一基准。
@@ -279,6 +295,8 @@ async function clickSend(r) {
     await ps("ui-click.ps1", ["-X", String(x), "-Y", String(y)]);
 }
 
+=======
+>>>>>>> f0cda20d2e6eec566c35c4e6fc6c46e3105ce6be
 async function paste(text, enter = false) {
     await ps("ui-paste.ps1", ["-Text", text, ...(enter ? ["-Enter"] : "")], true);
 }
@@ -387,12 +405,16 @@ async function openChat(r, target) {
     return false;
 }
 
+<<<<<<< HEAD
 // S26：用 QQ 自己注册的协议一步打开会话（和 toast 的 launch 同款），跳过搜索/双击/验证。
 async function openByUrl(url) {
     await ps("open-url.ps1", ["-Url", url]);
 }
 
 async function doSend(target, text, opts = {}) {
+=======
+async function doSend(target, text) {
+>>>>>>> f0cda20d2e6eec566c35c4e6fc6c46e3105ce6be
     // 试运行开关：只记录不点鼠标，用于离线验证整条回复链路
     if (process.env.QQBOT_DRY_SEND === "1") {
         fs.appendFileSync(
@@ -432,6 +454,7 @@ async function doSend(target, text, opts = {}) {
             const alreadyOpen = lastTarget === target && (await chatOpen(r));
             if (!alreadyOpen) {
                 lastTarget = null;
+<<<<<<< HEAD
                 // S26：有协议直达 URL 就先用它一步打开会话，跳过"搜索→双击→验证"(~12s)。
                 // 打不开就回退 openChat，行为与旧版一致（opts.openUrl 来自 engine 的 toast peerUin）。
                 let opened = false;
@@ -450,6 +473,9 @@ async function doSend(target, text, opts = {}) {
                     }
                 }
                 if (!opened && !(await openChat(r, target))) {
+=======
+                if (!(await openChat(r, target))) {
+>>>>>>> f0cda20d2e6eec566c35c4e6fc6c46e3105ce6be
                     console.log(`[send] 第 ${round} 轮没能打开与「${target}」的会话面板`);
                     continue;
                 }
@@ -512,7 +538,11 @@ async function doSend(target, text, opts = {}) {
     }
 
     await ensureFocus();
+<<<<<<< HEAD
     await clickSend(r);
+=======
+    await click(r, R.send);
+>>>>>>> f0cda20d2e6eec566c35c4e6fc6c46e3105ce6be
     await sleep(500);
 
     // 发送成功后 QQ 会清空输入框（占位符回来），所以 after 应当和空态几乎一样。
@@ -526,7 +556,11 @@ async function doSend(target, text, opts = {}) {
 
     // 文字确实还在输入框里时才重试点击：不可能造成重复发送。
     console.log(`[send] 回执未通过（span=${span} back=${back} noise=${noise}），重试一次发送`);
+<<<<<<< HEAD
     await clickSend(r);
+=======
+    await click(r, R.send);
+>>>>>>> f0cda20d2e6eec566c35c4e6fc6c46e3105ce6be
     await sleep(550);
     const retry = await probeInk(r, "retry");
     const back2 = retry && empty ? diffPixels(empty.img, retry.img) : -1;
@@ -544,13 +578,21 @@ async function doSend(target, text, opts = {}) {
 }
 
 // 串行化所有发送，避免 UI 竞态
+<<<<<<< HEAD
 export function send(target, text, opts = {}) {
+=======
+export function send(target, text) {
+>>>>>>> f0cda20d2e6eec566c35c4e6fc6c46e3105ce6be
     const job = chain.then(async () => {
         runtime.sendHealth.sending = true;
         runtime.sendHealth.sendingSince = Date.now();
         try {
             try {
+<<<<<<< HEAD
                 return await doSend(target, text, opts);
+=======
+                return await doSend(target, text);
+>>>>>>> f0cda20d2e6eec566c35c4e6fc6c46e3105ce6be
             } catch (e) {
                 const msg = String((e as any)?.message || e);
                 // 重试的四种情况都保证"上一次没把消息发出去"：
@@ -567,7 +609,11 @@ export function send(target, text, opts = {}) {
                 console.log(`[send] 上一轮没发出去，整轮重试：${msg.slice(0, 140)}`);
                 runtime.alert("send-retry", "warn", `发送未完成，正在自动重试一次：${msg.slice(0, 120)}`);
                 await sleep(600);
+<<<<<<< HEAD
                 return await doSend(target, text, opts);
+=======
+                return await doSend(target, text);
+>>>>>>> f0cda20d2e6eec566c35c4e6fc6c46e3105ce6be
             }
         } finally {
             runtime.sendHealth.sending = false;

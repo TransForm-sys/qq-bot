@@ -1896,6 +1896,7 @@ node tools/test-plain.mjs      # 11 项：该删的删了、不该动的没动�
 - 清洗只管**发出去**的文本；输入侧（对方发来的 markdown）不动。
 - `---` 变空行后可能出现"连续空行"，收尾统一压成最多一个空行。
 - 星号删完可能留双空格，已压成单空格。
+<<<<<<< HEAD
 
 ---
 
@@ -2888,3 +2889,5 @@ dataline/{.thumb,.tmp}  msgbackup/temp  mmkv  log  log-cache  OnlineStatus  ams
 - 长消息全文（R1/R36）仍未实现（R46：toast 截断 128 字）。
 
 > 一句话：**S26（协议直达开会话）+ S23（常驻 UI 执行器）+ 不拆条，把单条回复从 47s 压到 ~15s（UI 从 28s 到 13s），并全程保留失败自动回退与发送回执校验。**
+=======
+>>>>>>> f0cda20d2e6eec566c35c4e6fc6c46e3105ce6be
