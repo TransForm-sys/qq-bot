@@ -14,10 +14,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-<<<<<<< HEAD
 import { store } from "./config.ts";
-=======
->>>>>>> f0cda20d2e6eec566c35c4e6fc6c46e3105ce6be
 
 // 单张图的上限。DeepSeek 的请求体上限是 48 MiB，base64 会膨胀 4/3，
 // 8 MiB 原图 -> 约 10.7 MiB 编码后，留足余量。
@@ -78,7 +75,6 @@ function monthDir(atMs: number) {
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
 }
 
-<<<<<<< HEAD
 // QQ 数据根（Tencent Files）自动探测：用户无需手动填 storagePath。
 // 优先用 config.storagePath；否则在常见位置（我的文档 / QQ-chat / 其它盘符）里
 // 找「含 <uin>/nt_qq 的 Tencent Files 目录」。结果缓存 60s，配置变更会自然失效重算。
@@ -143,20 +139,6 @@ export function resolveTencentRoot(uin: string) {
 
 function thumbDir(uin: string, atMs: number) {
     return path.join(resolveTencentRoot(uin), uin, "nt_qq", "nt_data", "Pic", monthDir(atMs), "Thumb");
-=======
-function thumbDir(uin: string, atMs: number) {
-    return path.join(
-        os.homedir(),
-        "Documents",
-        "Tencent Files",
-        uin,
-        "nt_qq",
-        "nt_data",
-        "Pic",
-        monthDir(atMs),
-        "Thumb"
-    );
->>>>>>> f0cda20d2e6eec566c35c4e6fc6c46e3105ce6be
 }
 
 // 列出 atMs 附近落盘的缩略图，按时间从新到旧。
@@ -219,7 +201,6 @@ export function looksLikeImage(text) {
 
 // 等图片落盘：通知可能比缩略图早几百毫秒到两三秒，
 // 收到通知立刻找会扑空。总共最多等 tries * 700ms。
-<<<<<<< HEAD
 // 同一张图被"重发"时，QQ 不会重写缩略图文件（md5 相同的缓存，mtime 仍是旧的），
 // 于是按 mtime 的"时间窗配对"对不上。这里兜底：取该会话当月目录里最新的一张，
 // 只要它 30 秒内没被处理过、且是 2 小时内的图，就认作本条消息的图。
@@ -253,15 +234,12 @@ function newestThumb(uin, atMs) {
     return best;
 }
 
-=======
->>>>>>> f0cda20d2e6eec566c35c4e6fc6c46e3105ce6be
 export async function waitForImage(uin, atMs, tries = 4) {
     for (let i = 0; i < tries; i++) {
         const p = claimIncomingImage(uin, atMs);
         if (p) return p;
         if (i < tries - 1) await new Promise((r) => setTimeout(r, 700));
     }
-<<<<<<< HEAD
     // 兜底：处理"同一张图重发"（QQ 不重写缩略图，时间窗必对不上）
     const row = newestThumb(uin, atMs);
     if (row) {
@@ -271,8 +249,6 @@ export async function waitForImage(uin, atMs, tries = 4) {
             return row.path;
         }
     }
-=======
->>>>>>> f0cda20d2e6eec566c35c4e6fc6c46e3105ce6be
     return null;
 }
 
