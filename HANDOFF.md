@@ -1896,7 +1896,6 @@ node tools/test-plain.mjs      # 11 项：该删的删了、不该动的没动�
 - 清洗只管**发出去**的文本；输入侧（对方发来的 markdown）不动。
 - `---` 变空行后可能出现"连续空行"，收尾统一压成最多一个空行。
 - 星号删完可能留双空格，已压成单空格。
-<<<<<<< HEAD
 
 ---
 
@@ -2889,5 +2888,34 @@ dataline/{.thumb,.tmp}  msgbackup/temp  mmkv  log  log-cache  OnlineStatus  ams
 - 长消息全文（R1/R36）仍未实现（R46：toast 截断 128 字）。
 
 > 一句话：**S26（协议直达开会话）+ S23（常驻 UI 执行器）+ 不拆条，把单条回复从 47s 压到 ~15s（UI 从 28s 到 13s），并全程保留失败自动回退与发送回执校验。**
-=======
->>>>>>> f0cda20d2e6eec566c35c4e6fc6c46e3105ce6be
+
+---
+
+## 37. 2026-12-01 图片接收修复（通道竞争 / 自动路径 / 重发兜底）+ 联网开关
+
+> 现象：发图后 bot 回"看不见/只有一个图片占位"，WebUI 报 `recv-image-miss`。
+
+### 37.1 排查（`bot.jsonl` + `Pic/Thumb` 实况）
+
+1. **首测 22:20**：缩略图 `8bf52de3…_720.png` 于 **22:20:37** 落盘，带配文的通知 `"[图片]总结一下图片内容"` 于 **22:20:38** 到达。但**缩略图监视通道 1 秒内就 markSeen 抢走**了这张图 → 通知通道 `waitForImage` 找不到（已 seen）→ 回"看不见"；而监视通道自己那条事件 22:20:54 才排进串行链、又撞上 **`skip-rate`** 被丢。→ 图彻底没看。
+2. **复测 22:26**：`nt_data` 下**只写了一个日志、没有任何图片文件**（Pic 仍是旧图，mtime 未变）。说明是**同一张截图重发**：QQ 复用旧缩略图（md5 相同、不重写文件）→ 按"落盘时间"配对永远对不上。
+
+### 37.2 修复
+
+| 文件 | 改动 |
+|---|---|
+| `src/recv-image.ts` | ① **自动探测 QQ 数据根** `resolveTencentRoot()`：优先 `storagePath`，否则在 `Documents` / `QQ-chat` / 各盘符找含 `<uin>/nt_qq` 的 `Tencent Files`（**storagePath 可留空**，别人用不用手动找路径）；② **重发兜底** `waitForImage`：时间窗找不到时，取当月目录里最新一张（30s 内未处理、2h 内）认作本条 |
+| `src/recv-image-watch.ts` | **延后 8s 再认领**（`GRACE_MS`）：先让"带配文、知道 peer"的通知通道拿图；8s 内没被通知通道认走（图不弹通知的情况）才由监视通道兜底 |
+| `src/engine.ts` | 看图后**保留配文**：`[图片]总结一下图片内容` 里的"总结一下图片内容"不再被描述覆盖丢掉 |
+
+> 兜底配对的代价：极少数会错配到最近一张旧图（个人单聊场景可接受，比"看不见"强）。
+
+### 37.3 联网开关（顺带）
+
+之前 `config.search.enabled=false`（早期 mock 配置遗留）→ 引擎不给模型联网工具，问"TGA2026"只能答"不知道"。已置 `search.enabled=true`（`provider=auto`）。`tools/test-web.mjs` 实测：3 次工具调用（Bing 搜索 + 读正文），正确答出提名名单。**这是配置问题，不是联网代码坏了。**
+
+### 37.4 GitHub 上传时的合并残留（本文件随更新修复）
+
+上传到 GitHub 时用 `git pull --allow-unrelated-histories` 合并了远程初始 README，**冲突标记 `<<<<<<< / ======= / >>>>>>>` 没清掉**，导致 README 的 mermaid 图在 GitHub 渲染失败（`Parse error ... <<<<<<< HEAD`）。本次把 `README.md` / `HANDOFF.md` 换回干净版本（无冲突标记），mermaid 恢复渲染。
+
+> 一句话：**图片三处修复（自动路径 / 重发兜底 / 监视让路 + 保留配文）+ 打开联网开关；GitHub 上 README 的冲突残留也一并清理。**
