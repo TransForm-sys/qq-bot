@@ -3236,3 +3236,42 @@ bot 内首次巡检 (session1)  -> guard={"ok":true,"checks":{"qq":8,"botPidAliv
 - "进程还在"不可信：睡眠/唤醒后 Node 可能假死。心跳看门狗是唯一能兜住这种情况的东西。
 - 看门狗必须跑在**交互式 session 1**（与 bot 相同），才能 `Start-ScheduledTask QQBotRun` 把 bot 拉回桌面会话。
 - 附带注意：在 bot 的 PowerShell 控制台里用鼠标**选中文字**会触发 QuickEdit 暂停输出，极端情况下也会卡死进程；看日志时别选文本，按 Esc/Enter 恢复。
+
+---
+
+## 46. 2026-12-02 开机自启链补全（重启后停在登录界面）
+
+### 46.1 用户反馈
+
+"我在中途重启了一下电脑就成这样了，你没加开机自启动吗？"
+
+### 46.2 现状盘点（VM 实测）
+
+- VM 上次启动：2026-12-02 **18:14:51**，此后没有重启过；之前那次失联是"睡眠 + 唤醒后事件循环假死"（见 §45），不是重启。
+- 已具备：
+  - MySQL：`MySQLBot` 服务，自动启动；
+  - QQ：HKCU `Run` 键 `QQNT=C:\Program Files\Tencent\QQNT\QQ.exe /background`（登录后自启）；
+  - bot：计划任务 `QQBotRun`，触发器 **AtLogOn**（登录时启动）；
+  - 看门狗：计划任务 `QQBotWatch`，每 2 分钟心跳巡检（交互式，登录后生效）。
+- **缺失**：
+  - Windows **自动登录**：`HKLM\...\Winlogon\AutoAdminLogon` 为空 → 重启后停在登录界面，QQ/计划任务全部不会运行；
+  - 宿主机 **Hyper-V 自动开机**：未确认/未配置（需要宿主管理员，本项目会话无权限）；
+  - 宿主机电源计划是否睡眠未确认。
+
+结论：重启后卡在登录界面，是"没有开机自启"的直接原因；不是 bot 代码问题。
+
+### 46.3 补全方案
+
+1. **Windows 自动登录**（VM 内，管理员）：
+   - 新增 `tools/enable-autologon.ps1`：交互式输入一次账号密码（`Read-Host -AsSecureString`，本地写 `Winlogon\DefaultPassword`），设置 `AutoAdminLogon=1 / DefaultUserName / DefaultDomainName`；`-Disable` 可撤销。
+   - 密码只存在 VM 注册表（明文 `DefaultPassword`），仅适用于专用 VM；不接受把密码交给他人/上传。
+   - 替代方案：`netplwiz` 取消"要输入用户名和密码"，效果相同。
+2. **Hyper-V 自动开机**（宿主机，管理员）：
+   - Hyper-V 管理器 → VM → 设置 → 管理 → 自动启动操作 → "如果以前在运行则自动启动"（或始终启动）。
+3. **宿主机电源**：确认宿主不会睡眠；VM 内已 `powercfg /change standby-timeout-ac 0` + `hibernate off`（§45）。
+4. 登录后链路：QQ（Run 键）→ `QQBotRun`（AtLogOn）拉起 bot → `QQBotWatch`（每 2 分钟）兜底假死；MySQL 服务自动。
+
+### 46.4 验证
+
+- 脚本已部署到 VM 并做语法校验（未执行：需要用户在 VM 控制台输入密码）。
+- 待用户配置完成后重启 VM 验证：预期自动登录 → QQ 自动启动 → bot 在 1~2 分钟内上线并恢复收发；结果回填本节。

@@ -154,6 +154,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\install-autostart.ps1
 注册计划任务：登录自启 + 每 5 分钟巡检的 watchdog（单实例，不叠进程）。
 **从终端直接启动的进程会被回收，只有计划任务可靠**——这是踩过的坑。
 
+**重启也要自动恢复（VM 场景）**：登录自启只解决“登录之后”。要让整机/虚拟机重启后也自动回来，还差两环：
+
+1. **Windows 自动登录**（否则重启后停在登录界面，QQ/计划任务都不会运行）：
+   在 VM 里以管理员身份运行 `tools\enable-autologon.ps1`，输入一次该账号的 Windows 密码（仅本机注册表保存，不上传）；`-Disable` 可关闭。仅建议用于专用 VM。
+2. **Hyper-V 自动开机**：Hyper-V 管理器 → 选中 VM → 设置 → 管理 → 自动启动操作 → 选“如果以前在运行则自动启动”（需要宿主管理员）。
+3. 可选：确认宿主机电源计划没有睡眠（VM 睡眠会导致通知与 bot 一起停摆）。
+
+本项目在 VM 里还注册了两个计划任务：`QQBotRun`（登录时启动 bot）和 `QQBotWatch`（每 2 分钟心跳看门狗，进程丢失/假死自动重启）。
+
 ---
 
 ## 性能（同机实测，单条回复）
@@ -240,6 +249,7 @@ tools/                所有 PowerShell 辅助（必须 ASCII-only，见下）
   mysql-setup.ps1     MySQL 8.x 免安装部署（初始化 / 注册服务 / 建库建用户）
   find-qq.ps1         只读扫描 QQ 主窗口（pid/hwnd/几何），窗口自愈用
   heartbeat-watch.ps1 心跳看门狗（计划任务每 2 分钟；进程丢失/假死自动重启）
+  enable-autologon.ps1 开启/关闭 Windows 自动登录（专用 VM；密码本地输入）
   test-ask / selftest-send / test-plain / test-web / test-vision / mock-llm  调试与自检
 webui/                前端三件套（无构建、无框架）
 plugins/              示例插件
