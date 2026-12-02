@@ -1,0 +1,160 @@
+// P1 · 持久化数据库（零依赖：Node 内置 node:sqlite）
+//
+// 目的：把「收到的消息」先落库，做到
+//   1) 去重：同一条消息（同一 msgId）即使两个通道/重启后重复进来，也只处理一次；
+//   2) 可追溯：每条入站、每次发送都有记录（inbox / outbox）；
+//   3) 崩溃恢复：进程在处理中途挂掉，重启后能知道哪些没处理完（processing -> new）。
+//
+// 说明：本阶段只做"落库 + 去重 + 崩溃恢复 + 审计"，是否重跑/过期由 engine 的
+// replayStale 依据 expires_at 决定；发送仍是原有链路（失败已有 UI 内重试）。
+import fs from "node:fs";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { ROOT } from "./config.ts";
+
+const DATA = path.join(ROOT, "data");
+fs.mkdirSync(DATA, { recursive: true });
+const FILE = path.join(DATA, "bot.db");
+
+const db = new DatabaseSync(FILE);
+db.exec("PRAGMA journal_mode=WAL;");
+db.exec("PRAGMA busy_timeout=4000;");
+db.exec("PRAGMA synchronous=NORMAL;");
+db.exec(`
+CREATE TABLE IF NOT EXISTS inbox (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  msg_key TEXT UNIQUE,
+  evt TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'new',   -- new|processing|done|skipped|failed|expired
+  attempts INTEGER NOT NULL DEFAULT 0,
+  expires_at INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_inbox_status ON inbox(status, id);
+CREATE TABLE IF NOT EXISTS outbox (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  inbox_id INTEGER,
+  target TEXT,
+  text TEXT,
+  status TEXT NOT NULL DEFAULT 'sending', -- sending|sent|failed
+  error TEXT,
+  created_at INTEGER NOT NULL,
+  sent_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_outbox_inbox ON outbox(inbox_id, status);
+CREATE TABLE IF NOT EXISTS meta (
+  k TEXT PRIMARY KEY,
+  v TEXT
+);
+`);
+
+// 启动自愈：上次处理到一半（processing）的重新排队；发送中（sending）标记失败，
+// 不去盲目重发（避免"其实已发出"导致重复）。
+db.prepare("UPDATE inbox SET status='new', updated_at=? WHERE status='processing'").run(Date.now());
+db.prepare("UPDATE outbox SET status='failed', error='crashed-in-send' WHERE status='sending'").run();
+
+export function enqueueInbox(evt: any, msgKey: string, expiresAt: number): { inserted: boolean; id: number } {
+    const now = Date.now();
+    try {
+        const info = db
+            .prepare(
+                "INSERT OR IGNORE INTO inbox(msg_key, evt, status, expires_at, created_at, updated_at) VALUES(?,?, 'new', ?, ?, ?)"
+            )
+            .run(msgKey, JSON.stringify(evt), expiresAt, now, now);
+        const changes = Number(info.changes || 0);
+        let id = 0;
+        if (changes > 0) {
+            id = Number((info as any).lastInsertRowid || 0);
+        } else {
+            const row = db.prepare("SELECT id FROM inbox WHERE msg_key=?").get(msgKey) as any;
+            id = Number(row?.id || 0);
+        }
+        return { inserted: changes > 0, id };
+    } catch (e) {
+        console.error("[db] enqueueInbox failed:", String(e).slice(0, 160));
+        return { inserted: false, id: 0 };
+    }
+}
+
+export function markInbox(id: number, status: string, error = "") {
+    if (!id) return;
+    try {
+        db.prepare("UPDATE inbox SET status=?, last_error=?, updated_at=? WHERE id=?").run(
+            status,
+            error ? String(error).slice(0, 300) : null,
+            Date.now(),
+            id
+        );
+    } catch {
+        /* 记录失败不影响主流程 */
+    }
+}
+
+export function addOutbox(inboxId: number | null, target: string, text: string): number {
+    try {
+        const info = db
+            .prepare("INSERT INTO outbox(inbox_id, target, text, status, created_at) VALUES(?,?,?, 'sending', ?)")
+            .run(inboxId, String(target || ""), String(text || ""), Date.now());
+        return Number((info as any).lastInsertRowid || 0);
+    } catch {
+        return 0;
+    }
+}
+
+export function markOutbox(id: number, status: "sent" | "failed", error = "") {
+    if (!id) return;
+    try {
+        db.prepare("UPDATE outbox SET status=?, error=?, sent_at=? WHERE id=?").run(
+            status,
+            error ? String(error).slice(0, 300) : null,
+            status === "sent" ? Date.now() : null,
+            id
+        );
+    } catch {
+        /* ignore */
+    }
+}
+
+// 该 inbox 是否已经有"成功发出"的 outbox（用于崩溃恢复时避免重复回复）
+export function hasSentReply(inboxId: number): boolean {
+    try {
+        const row = db.prepare("SELECT 1 AS x FROM outbox WHERE inbox_id=? AND status='sent' LIMIT 1").get(inboxId) as any;
+        return Boolean(row);
+    } catch {
+        return false;
+    }
+}
+
+// 拉取崩溃遗留的、尚未处理的入站（更早 than olderThanMs），用于启动回放
+export function staleInbox(olderThanMs: number, limit = 20): Array<{ id: number; evt: any; expiresAt: number }> {
+    try {
+        const rows = db
+            .prepare("SELECT id, evt, expires_at FROM inbox WHERE status IN ('new','processing') AND created_at < ? ORDER BY id LIMIT ?")
+            .all(Date.now() - olderThanMs, limit) as any[];
+        return rows.map((r) => ({ id: Number(r.id), evt: JSON.parse(r.evt), expiresAt: Number(r.expires_at || 0) }));
+    } catch {
+        return [];
+    }
+}
+
+export function expireInbox(now: number) {
+    try {
+        db.prepare("UPDATE inbox SET status='expired', updated_at=? WHERE status IN ('new','processing') AND expires_at>0 AND expires_at<?").run(now, now);
+    } catch {
+        /* ignore */
+    }
+}
+
+export function stats() {
+    try {
+        const inbox = db.prepare("SELECT status, COUNT(*) c FROM inbox GROUP BY status").all() as any[];
+        const outbox = db.prepare("SELECT status, COUNT(*) c FROM outbox GROUP BY status").all() as any[];
+        return { inbox, outbox, file: FILE };
+    } catch {
+        return { inbox: [], outbox: [], file: FILE };
+    }
+}
+
+export const dbFile = FILE;

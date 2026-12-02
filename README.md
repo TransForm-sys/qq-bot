@@ -14,6 +14,7 @@
 - **会联网**：模型自己判断要不要查（function calling），不是关键词触发
 - **能看图**：从 QQ 本地缩略图取图，交给多模态模型描述
 - **记得住**：会话记忆、防重复、免打扰
+- **持久化**：消息与发送记录落在 Node 内置 `node:sqlite`（`data/bot.db`，WAL），入站去重、崩溃不丢、发送审计——依然零依赖
 
 ---
 
@@ -198,6 +199,7 @@ src/
   webui.ts            管理界面后端（配置 / 日志 / 连通测试 / SSE）
   runtime.ts          运行时状态与环形日志
   heartbeat.ts        心跳与健康信号
+  db.ts               持久化数据库（node:sqlite：inbox/outbox/meta，WAL，入站去重/崩溃恢复）
   dbcrypt.ts / recv-db.ts  历史遗留：NTQQ 库解密 / db 模式接收（已不推荐）
 tools/                所有 PowerShell 辅助（必须 ASCII-only，见下）
   executor.ps1        S23 常驻 UI 执行器（powershell -STA 长驻，stdin/stdout 命令循环）

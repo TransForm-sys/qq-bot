@@ -71,6 +71,11 @@ startWebui({
 // 心跳：给 watchdog 判断"进程活着但事件循环卡死/系统睡过"用
 startHeartbeat();
 
+// P1：启动后回放崩溃/重启遗留的未处理入站（过期不回、已发过不重复）
+setTimeout(() => {
+    engine.replayStale().catch(() => {});
+}, 8000);
+
 // 启动后把 QQ 窗口收回托盘。recover.ps1 -RestoreWindow 会把它摆到前台，
 // 而 QQ 在窗口处于前台时不产生系统通知 —— 接收路径全靠通知，不收回去就一直聋。
 setTimeout(() => {

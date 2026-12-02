@@ -2925,3 +2925,46 @@ dataline/{.thumb,.tmp}  msgbackup/temp  mmkv  log  log-cache  OnlineStatus  ams
 3. 教训：`git pull` 出冲突要**先删标记、改对再 `git add`**；mermaid 边标签统一用 `-->|文字|` / `-.->|文字|`，标签里别加引号、别用 `<br/>`。
 
 > 一句话：**图片三处修复（自动路径 / 重发兜底 / 监视让路 + 保留配文）+ 打开联网开关；GitHub 上 README 的冲突残留也一并清理。**
+
+---
+
+## 38. 2026-12-01 P1：消息持久化数据库（`node:sqlite`，零依赖）
+
+> 目标：先把「收到的消息」落库，做到 **去重 / 崩溃恢复 / 发送审计**。选型 **Node 内置 `node:sqlite`**（项目接收端 `recv-notify` 本就在用它读通知库），不引入任何 npm 依赖；`data/bot.db` 开 **WAL**（`bot.db-wal/-shm`）。
+
+### 38.1 表结构（`src/db.ts`，新建）
+
+| 表 | 关键列 | 作用 |
+|---|---|---|
+| `inbox` | `msg_key UNIQUE, evt(JSON), status(new/processing/done/skipped/failed/expired), attempts, expires_at, last_error` | 入站持久化 + **按 msgId 去重** |
+| `outbox` | `inbox_id, target, text, status(sending/sent/failed), error, sent_at` | 每次发送的审计记录 |
+| `meta` | `k, v` | 预留（游标等） |
+
+启动自愈：`processing → new`（上次处理到一半的重新排队）；`outbox sending → failed(crashed-in-send)`（不盲目重发，避免重复）。
+
+### 38.2 接入
+
+| 文件 | 改动 |
+|---|---|
+| `src/engine.ts` | `handle(evt)`：先 `enqueueInbox`（`msg_key` 重复则 `runtime.skip("db-dupe")` 丢弃）→ 串行处理 → 置 `done/failed`；`deliver()` 每段发送前写 `outbox(sending)`、成功后 `sent`、失败 `failed`；新增 `replayStale()` |
+| `src/index.ts` | 启动 8 秒后 `engine.replayStale()` 回放崩溃/重启遗留 |
+| `src/db.ts` | 建库/建表/PRAGMA + 上面这些操作 |
+
+`replayStale(olderThanMs=60s)`：只回放"落库了但没处理完"的入站；**过期（`expires_at` 已到）→ 标 `expired` 不回**；**已成功发过（`hasSentReply`）→ 标 `done` 不重复**；其余重跑一次。
+
+### 38.3 验证（VM 实跑 test-s26）
+
+```
+inbox  [{"status":"done","c":1}]
+outbox [{"status":"sent","c":1}]
+lastInbox {"id":1,"status":"done","msg_key":"s26-..."}
+```
+入站去重、处理置 done、发送审计 sent 均正常。
+
+### 38.4 本阶段边界（下一步 P1.5）
+
+- **尚未做**：LLM/网络失败的 **job 级自动重试与退避**（现在 `llm-offline` 仍静默丢弃、row 记 done）——需把 `process()` 的失败点改成可判定（返回 retry 状态）+ 定时 pump；以及 outbox 的后台重发消费者。
+- **尚未迁移**：`sessions/*.json`（memory）、插件 KV、`receive-cursor.json`、`image-seen.json` 还没进库（P1 只做 inbox/outbox）。
+- 保留旧 JSON 日志/会话作兜底；`node:sqlite` 同步 API 对低吞吐够用。
+
+> 一句话：**P1 第一步（`node:sqlite` + inbox 去重/崩溃恢复 + outbox 审计）已落地验证；自动重试/过期消费者与 memory 入库是下一步。**

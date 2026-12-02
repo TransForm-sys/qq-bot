@@ -11,6 +11,7 @@ import { describeImage, looksLikeImage, waitForImage } from "./recv-image.ts";
 import { noteInbound } from "./inbound-context.ts";
 import { runWebTool, webTools } from "./websearch.ts";
 import { plainParts, toPlain } from "./plain.ts";
+import * as db from "./db.ts";
 
 const log = fs.createWriteStream(path.join(ROOT, "data", "bot.jsonl"), { flags: "a" });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -57,6 +58,8 @@ export function createEngine() {
     const stamps = [];
     let lastAt = 0;
     let chain = Promise.resolve();
+    // 当前正在处理的入站记录 id（供 deliver 写 outbox 关联；串行链保证同一时刻只有一个）
+    let currentInboxId = 0;
 
     function allowed(evt, cfg) {
         if (evt.selfUin && cfg.botUin && evt.selfUin !== String(cfg.botUin)) return "not-my-account";
@@ -105,7 +108,14 @@ export function createEngine() {
             : undefined;
         for (let i = 0; i < parts.length; i++) {
             await typingDelay(parts[i], cfg);
-            await send(target, parts[i], { openUrl });
+            const obId = db.addOutbox(currentInboxId || null, target, parts[i]);
+            try {
+                await send(target, parts[i], { openUrl });
+                db.markOutbox(obId, "sent");
+            } catch (e) {
+                db.markOutbox(obId, "failed", String((e as any)?.message || e));
+                throw e;
+            }
             if (i < parts.length - 1) await sleep(320 + Math.random() * 380);
         }
         return parts;
@@ -326,11 +336,62 @@ export function createEngine() {
     }
 
     return {
-        // 串行处理，避免同一时刻多条消息抢 UI 焦点
+        // 串行处理，避免同一时刻多条消息抢 UI 焦点。
+        // P1：入站先落库去重（同 msgId 只处理一次），处理完标记 done/failed。
         handle(evt) {
-            const job = chain.then(() => process(evt)).catch((e) => {
-                runtime.error("engine", e);
-                record({ dir: "engine-error", error: String(e) });
+            const cfg = store.get();
+            const expiresAt = Date.now() + Number(cfg.reply?.staleAfterMs ?? 300000);
+            const key = String(evt?.msgId || `${evt?.kind}:${evt?.peerUin || evt?.groupId || ""}:${evt?.time || ""}`);
+            const ins = db.enqueueInbox(evt, key, expiresAt);
+            if (!ins.inserted) {
+                runtime.skip("db-dupe");
+                return Promise.resolve();
+            }
+            const job = chain
+                .then(async () => {
+                    currentInboxId = ins.id;
+                    try {
+                        await process(evt);
+                        db.markInbox(ins.id, "done");
+                    } catch (e) {
+                        db.markInbox(ins.id, "failed", String((e as any)?.message || e));
+                        throw e;
+                    } finally {
+                        currentInboxId = 0;
+                    }
+                })
+                .catch((e) => {
+                    runtime.error("engine", e);
+                    record({ dir: "engine-error", error: String(e) });
+                });
+            chain = job;
+            return job;
+        },
+
+        // 启动时回放"落库了但没处理完"的入站（进程崩溃/重启遗留）：
+        // 过期的标 expired（不回旧答案）；已经成功发过的标 done（不重复回）；其余重跑一次。
+        replayStale(olderThanMs = 60000) {
+            const job = chain.then(async () => {
+                db.expireInbox(Date.now());
+                for (const r of db.staleInbox(olderThanMs, 20)) {
+                    if (r.expiresAt && r.expiresAt < Date.now()) {
+                        db.markInbox(r.id, "expired");
+                        continue;
+                    }
+                    if (db.hasSentReply(r.id)) {
+                        db.markInbox(r.id, "done");
+                        continue;
+                    }
+                    currentInboxId = r.id;
+                    try {
+                        await process(r.evt);
+                        db.markInbox(r.id, "done");
+                    } catch (e) {
+                        db.markInbox(r.id, "failed", String((e as any)?.message || e));
+                    } finally {
+                        currentInboxId = 0;
+                    }
+                }
             });
             chain = job;
             return job;
