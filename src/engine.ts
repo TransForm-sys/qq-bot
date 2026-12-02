@@ -108,17 +108,21 @@ export function createEngine() {
         const openUrl = evt?.peerUin
             ? `ntqq-notification://externalCommand?subcmd=openExternalWindow;peerUin=${evt.peerUin};chatType=${evt.kind === "group" ? 2 : 1};windowName=MainWindow;scene=aio;`
             : undefined;
-        for (let i = 0; i < parts.length; i++) {
-            await typingDelay(parts[i], cfg);
-            const obId = db.addOutbox(currentInboxId || null, target, parts[i]);
-            try {
+        const sessionKey = evt?.kind === "group" ? `g-${evt.groupName || evt.groupId || ""}` : `p-${evt?.peerUin || ""}`;
+        const expiresAt = Date.now() + Number(cfg.reply?.staleAfterMs ?? 300000);
+        // P2：整条回复先落 outbox（pending）。发送成功->sent；失败->failed（send-ui 的失败都是"确认没发出"，可安全重发）。
+        const obId = db.addOutboxFull(currentInboxId || null, target, parts.join("\n\n"), expiresAt, openUrl, sessionKey);
+        try {
+            for (let i = 0; i < parts.length; i++) {
+                await typingDelay(parts[i], cfg);
+                if (i === 0) db.markOutboxSending(obId);
                 await send(target, parts[i], { openUrl });
-                db.markOutbox(obId, "sent");
-            } catch (e) {
-                db.markOutbox(obId, "failed", String((e as any)?.message || e));
-                throw e;
+                if (i < parts.length - 1) await sleep(320 + Math.random() * 380);
             }
-            if (i < parts.length - 1) await sleep(320 + Math.random() * 380);
+            db.markOutboxSent(obId);
+        } catch (e) {
+            db.markOutboxFailed(obId, String((e as any)?.message || e));
+            throw e;
         }
         return parts;
     }
@@ -437,6 +441,39 @@ export function createEngine() {
                     }
                     if (retrySignal) db.rescheduleOrExpire(r.id, retrySignal.error);
                     else db.markInbox(r.id, "done");
+                }
+            });
+            chain = job;
+            return job;
+        },
+
+        // P2：定时泵发送失败的回复（send-ui 的失败=确认没发出，可安全重发；sent/uncertain 不重发）
+        pumpOutbox() {
+            const job = chain.then(async () => {
+                for (const r of db.dueOutbox(Date.now(), 10)) {
+                    if (!r.target || !r.text) {
+                        db.markOutboxFailed(r.id, "empty");
+                        continue;
+                    }
+                    db.markOutboxSending(r.id);
+                    try {
+                        await send(r.target, r.text, { openUrl: r.openUrl });
+                        db.markOutboxSent(r.id);
+                        try {
+                            if (r.sessionKey) {
+                                const h = memory.load(r.sessionKey);
+                                const last = h[h.length - 1];
+                                if (!(last && last.role === "assistant" && last.content === r.text)) {
+                                    memory.append(r.sessionKey, "assistant", r.text);
+                                }
+                            }
+                        } catch {
+                            /* 记忆写失败不影响发送 */
+                        }
+                        record({ dir: "out", target: r.target, reply: r.text, via: "outbox-resend" });
+                    } catch (e) {
+                        db.rescheduleOrExpireOutbox(r.id, String((e as any)?.message || e));
+                    }
                 }
             });
             chain = job;

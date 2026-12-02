@@ -2980,3 +2980,14 @@ lastInbox {"id":1,"status":"done","msg_key":"s26-..."}
 - **未做（下一步）**：outbox 后台**重发消费者**（发送失败跨重启重发 + 幂等去重）、memory/KV/游标入库。
 
 > 一句话（P1.5）：**模型/网络临时故障不再"直接丢"，而是 10 分钟内退避重试（≤5 次）；过期仍不回旧答案。发送失败的重发与 memory 入库留待下一步。**
+
+### 38.6 P2：outbox 后台重发消费者（发送失败自动重发）
+
+- **schema**：`outbox` 增 `attempts / next_attempt_at / expires_at / open_url / session_key`（含老库 `ALTER` 迁移）。`deliver()` 现在把**整条回复**写成一行 outbox（`pending`）→ 发送前 `sending` → 成功 `sent` / 失败 `failed`（整条一条记录，便于重发）。
+- **安全前提（关键）**：`send-ui` 的所有发送失败（`SEND_UNCONFIRMED / SEND_NO_INPUT / SEND_NO_CHAT / FOCUS_LOST / ERR_*`）都只在**"确认没发出去"**时抛错——所以 `failed` 重发**不会重复**；崩在发送中途的（`sending`）启动时标 `uncertain`，**不重发**（宁可极少数丢一条，也不重复刷屏）。
+- **消费者**：`engine.pumpOutbox()`（`index` 每 10s）取到点 `pending/failed` 行 → `send(target, 已存文本, {openUrl})`（**不重跑 LLM**，直接发已生成文本）→ 成功 `sent` + 记忆补 assistant + 记 `out{via:"outbox-resend"}`；失败按 `[15s,30s,60s,120s,300s]` 退避，超 5 次或过期 → `expired`。
+- **幂等**：`sent` 不再发、`uncertain` 不重发；重启后 `pending/failed` 仍在库，继续按 `next_attempt_at` 重发。
+- **故障注入已实测（2026-12-01）**：注入一条 `failed` outbox（id=6，target TransForm）→ 22s 内被泵重发 → `status=sent, error=null`，`bot.jsonl` 出现 `out outbox-resend "outbox 消费者自检（重发）"`，消息真发到对方；正常 test-s26 仍 PASS。
+- **未做**：memory / 插件 KV / 游标 / image-seen 入库；多段回复若"部分成功部分失败"会整条重发（`splitSegments=1` 默认下不涉及）。
+
+> 一句话（P2）：**"收 → 生成 → 发"三段现在都有持久化兜底：收(去重/崩溃恢复) + 生成(LLM 失败退避重试) + 发(outbox 失败重发)，且都不会重复。**

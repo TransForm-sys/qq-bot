@@ -79,6 +79,7 @@ setTimeout(() => {
 // P1.5：每 10 秒泵一次"到点可重试"的入站（LLM/网络临时故障的退避重试）
 setInterval(() => {
     engine.pumpRetries().catch(() => {});
+    engine.pumpOutbox().catch(() => {});
 }, 10000).unref?.();
 
 // 启动后把 QQ 窗口收回托盘。recover.ps1 -RestoreWindow 会把它摆到前台，

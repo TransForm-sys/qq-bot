@@ -56,11 +56,25 @@ try {
 } catch {
     /* 列已存在 */
 }
+// 迁移：outbox 的 P2 列（重发用）
+for (const ddl of [
+    "ALTER TABLE outbox ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE outbox ADD COLUMN next_attempt_at INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE outbox ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE outbox ADD COLUMN open_url TEXT",
+    "ALTER TABLE outbox ADD COLUMN session_key TEXT"
+]) {
+    try {
+        db.exec(ddl);
+    } catch {
+        /* 已存在 */
+    }
+}
 
-// 启动自愈：上次处理到一半（processing）的重新排队；发送中（sending）标记失败，
-// 不去盲目重发（避免"其实已发出"导致重复）。
+// 启动自愈：上次处理到一半（processing）的重新排队；发送中（sending）标记 uncertain，
+// 不去盲目重发（可能已发出，避免重复；宁可极少数丢一条，也不重复刷屏）。
 db.prepare("UPDATE inbox SET status='new', updated_at=? WHERE status='processing'").run(Date.now());
-db.prepare("UPDATE outbox SET status='failed', error='crashed-in-send' WHERE status='sending'").run();
+db.prepare("UPDATE outbox SET status='uncertain', error='crashed-in-send' WHERE status='sending'").run();
 
 export function enqueueInbox(evt: any, msgKey: string, expiresAt: number): { inserted: boolean; id: number } {
     const now = Date.now();
@@ -99,28 +113,100 @@ export function markInbox(id: number, status: string, error = "") {
     }
 }
 
-export function addOutbox(inboxId: number | null, target: string, text: string): number {
+// —— outbox（P2：整条回复持久化 + 失败重发；sent 不再发，uncertain 不重发）——
+export function addOutboxFull(
+    inboxId: number | null,
+    target: string,
+    text: string,
+    expiresAt: number,
+    openUrl?: string,
+    sessionKey?: string
+): number {
     try {
         const info = db
-            .prepare("INSERT INTO outbox(inbox_id, target, text, status, created_at) VALUES(?,?,?, 'sending', ?)")
-            .run(inboxId, String(target || ""), String(text || ""), Date.now());
+            .prepare(
+                "INSERT INTO outbox(inbox_id, target, text, status, open_url, session_key, expires_at, created_at) VALUES(?,?,?, 'pending', ?,?,?, ?)"
+            )
+            .run(inboxId, String(target || ""), String(text || ""), openUrl || null, sessionKey || null, expiresAt || 0, Date.now());
         return Number((info as any).lastInsertRowid || 0);
     } catch {
         return 0;
     }
 }
 
-export function markOutbox(id: number, status: "sent" | "failed", error = "") {
+export function markOutboxSending(id: number) {
     if (!id) return;
     try {
-        db.prepare("UPDATE outbox SET status=?, error=?, sent_at=? WHERE id=?").run(
-            status,
-            error ? String(error).slice(0, 300) : null,
-            status === "sent" ? Date.now() : null,
+        db.prepare("UPDATE outbox SET status='sending' WHERE id=?").run(id);
+    } catch {
+        /* ignore */
+    }
+}
+
+export function markOutboxSent(id: number) {
+    if (!id) return;
+    try {
+        db.prepare("UPDATE outbox SET status='sent', sent_at=?, error=NULL WHERE id=?").run(Date.now(), id);
+    } catch {
+        /* ignore */
+    }
+}
+
+export function markOutboxFailed(id: number, error = "") {
+    if (!id) return;
+    try {
+        db.prepare("UPDATE outbox SET status='failed', error=? WHERE id=?").run(error ? String(error).slice(0, 300) : null, id);
+    } catch {
+        /* ignore */
+    }
+}
+
+// 发送失败 -> 退避改期（超次数/过期 -> 终态）
+export function rescheduleOrExpireOutbox(id: number, err: string) {
+    try {
+        const row = db.prepare("SELECT attempts, expires_at FROM outbox WHERE id=?").get(id) as any;
+        if (!row) return;
+        const now = Date.now();
+        if (row.expires_at && now >= Number(row.expires_at)) {
+            db.prepare("UPDATE outbox SET status='expired', error=? WHERE id=?").run(err ? String(err).slice(0, 300) : null, id);
+            return;
+        }
+        const attempts = Number(row.attempts || 0) + 1;
+        if (attempts > MAX_ATTEMPTS) {
+            db.prepare("UPDATE outbox SET status='failed', error=? WHERE id=?").run(err ? String(err).slice(0, 300) : null, id);
+            return;
+        }
+        const delay = BACKOFF_MS[Math.min(attempts - 1, BACKOFF_MS.length - 1)];
+        db.prepare("UPDATE outbox SET status='failed', attempts=?, next_attempt_at=?, error=? WHERE id=?").run(
+            attempts,
+            now + delay,
+            err ? String(err).slice(0, 300) : null,
             id
         );
     } catch {
         /* ignore */
+    }
+}
+
+// 到点可重发的 outbox（pending=发前崩，failed=确认没发出去；都不会重复）
+export function dueOutbox(now: number, limit = 10) {
+    try {
+        const rows = db
+            .prepare(
+                "SELECT id, inbox_id, target, text, open_url, session_key, expires_at FROM outbox WHERE status IN ('pending','failed') AND next_attempt_at<=? AND (expires_at=0 OR expires_at>?) ORDER BY id LIMIT ?"
+            )
+            .all(now, now, limit) as any[];
+        return rows.map((r) => ({
+            id: Number(r.id),
+            inboxId: r.inbox_id == null ? null : Number(r.inbox_id),
+            target: String(r.target || ""),
+            text: String(r.text || ""),
+            openUrl: r.open_url || undefined,
+            sessionKey: String(r.session_key || ""),
+            expiresAt: Number(r.expires_at || 0)
+        }));
+    } catch {
+        return [];
     }
 }
 
