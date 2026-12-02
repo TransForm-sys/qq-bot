@@ -50,6 +50,13 @@ CREATE TABLE IF NOT EXISTS meta (
 );
 `);
 
+// 迁移：老库没有 next_attempt_at（P1.5 退避重试用）
+try {
+    db.exec("ALTER TABLE inbox ADD COLUMN next_attempt_at INTEGER NOT NULL DEFAULT 0");
+} catch {
+    /* 列已存在 */
+}
+
 // 启动自愈：上次处理到一半（processing）的重新排队；发送中（sending）标记失败，
 // 不去盲目重发（避免"其实已发出"导致重复）。
 db.prepare("UPDATE inbox SET status='new', updated_at=? WHERE status='processing'").run(Date.now());
@@ -141,9 +148,49 @@ export function staleInbox(olderThanMs: number, limit = 20): Array<{ id: number;
 
 export function expireInbox(now: number) {
     try {
-        db.prepare("UPDATE inbox SET status='expired', updated_at=? WHERE status IN ('new','processing') AND expires_at>0 AND expires_at<?").run(now, now);
+        db.prepare("UPDATE inbox SET status='expired', updated_at=? WHERE status IN ('new','processing','retry') AND expires_at>0 AND expires_at<?").run(now, now);
     } catch {
         /* ignore */
+    }
+}
+
+// P1.5：可重试失败 -> 退避改期（attempts+1，走指数退避）；超过次数或已过期 -> 终态。
+const MAX_ATTEMPTS = 5;
+const BACKOFF_MS = [15000, 30000, 60000, 120000, 300000];
+export function rescheduleOrExpire(id: number, err: string) {
+    try {
+        const row = db.prepare("SELECT attempts, expires_at FROM inbox WHERE id=?").get(id) as any;
+        if (!row) return;
+        const now = Date.now();
+        if (row.expires_at && now >= Number(row.expires_at)) {
+            markInbox(id, "expired", err);
+            return;
+        }
+        const attempts = Number(row.attempts || 0) + 1;
+        if (attempts > MAX_ATTEMPTS) {
+            markInbox(id, "failed", err);
+            return;
+        }
+        const delay = BACKOFF_MS[Math.min(attempts - 1, BACKOFF_MS.length - 1)];
+        db.prepare(
+            "UPDATE inbox SET status='retry', attempts=?, next_attempt_at=?, last_error=?, updated_at=? WHERE id=?"
+        ).run(attempts, now + delay, err ? String(err).slice(0, 300) : null, now, id);
+    } catch {
+        /* ignore */
+    }
+}
+
+// 到点可重试的入站（泵每 N 秒拉一次）
+export function dueRetries(now: number, limit = 10): Array<{ id: number; evt: any; expiresAt: number }> {
+    try {
+        const rows = db
+            .prepare(
+                "SELECT id, evt, expires_at FROM inbox WHERE status='retry' AND next_attempt_at<=? AND (expires_at=0 OR expires_at>?) ORDER BY next_attempt_at LIMIT ?"
+            )
+            .all(now, now, limit) as any[];
+        return rows.map((r) => ({ id: Number(r.id), evt: JSON.parse(r.evt), expiresAt: Number(r.expires_at || 0) }));
+    } catch {
+        return [];
     }
 }
 

@@ -60,6 +60,8 @@ export function createEngine() {
     let chain = Promise.resolve();
     // 当前正在处理的入站记录 id（供 deliver 写 outbox 关联；串行链保证同一时刻只有一个）
     let currentInboxId = 0;
+    // P1.5：本轮是否发生了"可重试"的失败（LLM 网络/限流/5xx/超时）。由 process 置位，handle/pump 读。
+    let retrySignal: { error: string } | null = null;
 
     function allowed(evt, cfg) {
         if (evt.selfUin && cfg.botUin && evt.selfUin !== String(cfg.botUin)) return "not-my-account";
@@ -121,8 +123,9 @@ export function createEngine() {
         return parts;
     }
 
-    async function process(evt) {
+    async function process(evt, isRetry = false) {
         const cfg = store.get();
+        retrySignal = null;
         runtime.event(evt);
         record({ dir: "in", ...evt });
         // 记下"最近是谁在说话"，图片的第二条通道（recv-image-watch.ts）靠它决定回给谁
@@ -189,13 +192,13 @@ export function createEngine() {
             return;
         }
 
-        if (!rateOk(cfg)) {
+        if (!isRetry && !rateOk(cfg)) {
             runtime.skip("rate");
             record({ dir: "skip-rate", id: evt.msgId });
             return;
         }
 
-        if (cfg.reply.readDelayMs?.[1] > 0) await sleep(rand(cfg.reply.readDelayMs));
+        if (!isRetry && cfg.reply.readDelayMs?.[1] > 0) await sleep(rand(cfg.reply.readDelayMs));
 
         const key = evt.kind === "group" ? `g-${evt.groupName || evt.groupId}` : `p-${evt.peerUin}`;
         let userLine = evt.kind === "group" ? `${evt.senderName || "群友"}: ${evt.text}` : String(evt.text);
@@ -242,7 +245,11 @@ export function createEngine() {
             }
         }
 
-        const history = memory.append(key, "user", userLine, budget);
+        // P1.5：调模型前不落记忆——重试时就不会重复写入。先取既有历史，并去掉"上次失败遗留的同一条 user 尾巴"。
+        let prior = memory.load(key);
+        if (prior.length && prior[prior.length - 1].role === "user" && prior[prior.length - 1].content === userLine) {
+            prior = prior.slice(0, -1);
+        }
 
         // 联网：给模型 web_search / open_url 两个工具，由它自己决定要不要查。
         // 关键词触发那种写法在中文里太脆（"最近""新出的"到处都有），
@@ -251,7 +258,7 @@ export function createEngine() {
 
         let messages = [
             { role: "system", content: searchOn ? persona() + "\n\n" + SEARCH_NOTE : persona() },
-            ...history.slice(0, -1),
+            ...prior,
             { role: "user", content: userLine }
         ];
         messages = await plugins.beforeReply({ evt, messages, cfg });
@@ -282,19 +289,34 @@ export function createEngine() {
                 }
             } else {
                 runtime.error("llm", e);
-                // 断网：这条注定没有回复，而且不能"等网络恢复再补"——
-                // 那会把几分钟前的旧答案发给现在的对话。宁可静默丢弃，让对方重发。
+                // P1.5：网络/限流/5xx/超时 属于"临时故障"，置 retrySignal 让外层退避重试；
+                // 401/402/403/404 是配置/权限错误，重试无意义，按失败处理（不置信号）。
+                const emsg = String(e?.message || e);
+                const retryable =
+                    e?.offline ||
+                    /network|fetch failed|socket|ECONN|ECONNRESET|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|timeout|timed out|429|50\d/i.test(emsg);
                 if (e?.offline) {
                     runtime.skip("llm-offline");
-                    console.log(`[llm] 网络不可达，本条不回复（恢复后不回补，需对方重发）: ${String(e).slice(0, 100)}`);
+                    console.log(`[llm] 网络不可达，已排入退避重试（过期前会重试；不再立即丢弃）: ${emsg.slice(0, 100)}`);
                 }
                 record({
                     dir: e?.offline ? "llm-offline" : "llm-error",
                     error: String(e).slice(0, 500),
-                    attempts: e.attempts || []
+                    attempts: e.attempts || [],
+                    retryable
                 });
+                if (retryable) retrySignal = { error: emsg.slice(0, 300) };
                 return;
             }
+        }
+
+        // 模型成功了才把这条 user 落进记忆（幂等：上一次重试已落过就不重复）
+        try {
+            const h = memory.load(key);
+            const last = h[h.length - 1];
+            if (!(last && last.role === "user" && last.content === userLine)) memory.append(key, "user", userLine, budget);
+        } catch {
+            /* 磁盘异常不阻塞回复 */
         }
 
         const raw = String(out.text || "").trim();
@@ -352,7 +374,8 @@ export function createEngine() {
                     currentInboxId = ins.id;
                     try {
                         await process(evt);
-                        db.markInbox(ins.id, "done");
+                        if (retrySignal) db.rescheduleOrExpire(ins.id, retrySignal.error);
+                        else db.markInbox(ins.id, "done");
                     } catch (e) {
                         db.markInbox(ins.id, "failed", String((e as any)?.message || e));
                         throw e;
@@ -384,13 +407,36 @@ export function createEngine() {
                     }
                     currentInboxId = r.id;
                     try {
-                        await process(r.evt);
-                        db.markInbox(r.id, "done");
+                        await process(r.evt, true);
+                        if (retrySignal) db.rescheduleOrExpire(r.id, retrySignal.error);
+                        else db.markInbox(r.id, "done");
                     } catch (e) {
                         db.markInbox(r.id, "failed", String((e as any)?.message || e));
                     } finally {
                         currentInboxId = 0;
                     }
+                }
+            });
+            chain = job;
+            return job;
+        },
+
+        // P1.5：定时泵——处理到点可重试的入站（退避后重跑；过期/超次数在 db 里终态化）
+        pumpRetries() {
+            const job = chain.then(async () => {
+                db.expireInbox(Date.now());
+                for (const r of db.dueRetries(Date.now(), 10)) {
+                    currentInboxId = r.id;
+                    retrySignal = null;
+                    try {
+                        await process(r.evt, true);
+                    } catch (e) {
+                        retrySignal = { error: String((e as any)?.message || e) };
+                    } finally {
+                        currentInboxId = 0;
+                    }
+                    if (retrySignal) db.rescheduleOrExpire(r.id, retrySignal.error);
+                    else db.markInbox(r.id, "done");
                 }
             });
             chain = job;

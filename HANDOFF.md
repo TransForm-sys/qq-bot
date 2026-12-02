@@ -2968,3 +2968,15 @@ lastInbox {"id":1,"status":"done","msg_key":"s26-..."}
 - 保留旧 JSON 日志/会话作兜底；`node:sqlite` 同步 API 对低吞吐够用。
 
 > 一句话：**P1 第一步（`node:sqlite` + inbox 去重/崩溃恢复 + outbox 审计）已落地验证；自动重试/过期消费者与 memory 入库是下一步。**
+
+### 38.5 P1.5：LLM/网络临时故障的自动重试 + 退避
+
+- **触发**：`process(evt, isRetry)` 里，`chat()` 抛出可重试错误（`offline` / network / timeout / 429 / 5xx）→ 置引擎级 `retrySignal`；401/402/403/404（配置/权限）**不重试**。
+- **调度**：`handle` / `replayStale` / `pumpRetries` 读到 `retrySignal` → `db.rescheduleOrExpire(id)`：`attempts+1`，按 `[15s,30s,60s,120s,300s]` 退避写入 `next_attempt_at`；超过 5 次或超过 `expires_at`（= `staleAfterMs`，默认 ~10 分钟）→ 终态 `failed`/`expired`（**过期不回旧答案**）。
+- **定时泵**：`index.ts` 每 10 秒 `engine.pumpRetries()` 拉"到点可重试"的入站（串行链内，不与正常消息抢 UI）。重启后 `status='retry'` 的行也在，会继续按 `next_attempt_at` 重试。
+- **记忆不污染**（关键）：调模型前**不落 user 记忆**，LLM 成功后才**幂等落库**（上一条已是同一条 user 则跳过）；重试时构建 prompt 会去掉"上次失败遗留的同一条 user 尾巴"。重试还跳过限流与"读延迟"（`isRetry`）。
+- **验证**：正常路径 test-s26 仍 PASS（inbox `done` / outbox `sent`，回复正常）；`next_attempt_at` 列迁移成功。
+- **尚未跑**：故障注入测试（把 baseURL 指到死端口观测 15s/30s/60s 退避曲线）——建议低峰期用临时端点验证一次。
+- **未做（下一步）**：outbox 后台**重发消费者**（发送失败跨重启重发 + 幂等去重）、memory/KV/游标入库。
+
+> 一句话（P1.5）：**模型/网络临时故障不再"直接丢"，而是 10 分钟内退避重试（≤5 次）；过期仍不回旧答案。发送失败的重发与 memory 入库留待下一步。**
