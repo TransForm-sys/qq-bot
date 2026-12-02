@@ -7,7 +7,8 @@ import * as memory from "./memory.ts";
 import { send } from "./send-ui.ts";
 import { plugins } from "./plugins.ts";
 import { runtime } from "./runtime.ts";
-import { describeImage, looksLikeImage, waitForImage } from "./recv-image.ts";
+import { looksLikeImage } from "./recv-image.ts";
+import * as media from "./media.ts";
 import { noteInbound } from "./inbound-context.ts";
 import { runWebTool, webTools } from "./websearch.ts";
 import { plainParts, toPlain } from "./plain.ts";
@@ -17,9 +18,7 @@ const log = fs.createWriteStream(path.join(ROOT, "data", "bot.jsonl"), { flags: 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const rand = ([a, b]) => a + Math.random() * Math.max(0, b - a);
 
-// 每个会话最近一次"看图成功"的时间。图片有两条到达路径（通知 / 缩略图监视），
-// 后者先回了的话，前者的 "[图片]" 就只当作重复，不再回一句空的。
-const imageHandledAt = new Map();
+// 图片通道去重已移到 src/media.ts（seenBase / handledAt）。
 
 // 联网工具的用法说明。拼在人设后面，让模型自己决定什么时候查 ——
 // 关键词触发那种写法在中文里太脆（"最近""新出的"满地都是）。
@@ -208,45 +207,16 @@ export function createEngine() {
         let userLine = evt.kind === "group" ? `${evt.senderName || "群友"}: ${evt.text}` : String(evt.text);
         const budget = Number(cfg.models?.historyTokens ?? 3000);
 
-        // 图片消息：通知里只有 "[图片]" 两个字，图片本体得从 QQ 的本地缩略图里捞
-        // （见 src/recv-image.ts）。这里先把它转成一段文字描述，再走正常对话 ——
-        // 主链路保持纯文本，看图失败也只是少了描述，不会连回复一起挂掉。
-        // 描述会一起写进会话记忆，后面几轮模型仍然"记得"这张图。
-        //
-        // evt.imagePath 来自缩略图监视通道（recv-image-watch.ts）：QQ 有时压根
-        // 不发图片通知，那条通道直接盯文件，路径已经确定，不需要再配对。
-        if (cfg.imageVision !== false && (evt.imagePath || looksLikeImage(evt.text))) {
-            const imgPath = evt.imagePath || (await waitForImage(evt.selfUin || cfg.botUin, evt.time ?? Date.now()));
-            if (!imgPath) {
-                // 同一张图可能已经被缩略图通道回过了（两条通道的时间差可达几十秒），
-                // 这时再回一句"[图片]"就是重复刷屏，直接跳过。
-                const handledAt = imageHandledAt.get(key) || 0;
-                if (Date.now() - handledAt < 120000) {
-                    runtime.skip("image-dup");
-                    return;
-                }
-                console.log("[image] 是图片消息，但本地没找到缩略图（闪照 / 表情 / 还没落盘）");
-                runtime.alert("recv-image-miss", "warn", "收到图片消息但没找到本地缩略图，只能按文字处理");
-            } else {
-                const desc = await describeImage(cfg, imgPath).catch((e) => {
-                    console.log("[image] 看图失败:", String(e).slice(0, 140));
-                    return null;
-                });
-                if (desc) {
-                    const prefix = evt.kind === "group" ? `${evt.senderName || "群友"}: ` : "";
-                    // 措辞很重要：不写清"这是系统识别的"，模型会以为描述是对方手打的，
-                    // 于是回出"你直接把画面转成文字了嘛"这种跑偏的话。
-                    // 保留配文：用户常"发图 + 一句话"（如 "[图片]总结一下图片内容"），
-                    // 只去掉 [图片] 记号，剩下的配文接在描述后面，别丢。
-                    const caption = String(evt.text || "").replace(/\[图片\]|\[图片消息\]|\[闪照\]/g, "").trim();
-                    userLine = `${prefix}[图片]（系统识别到的画面，不是对方打的字：${desc}）${caption ? "；对方还说：" + caption : ""}`;
-                    imageHandledAt.set(key, Date.now());
-                    console.log(`[image] 已识别 ${path.basename(imgPath)}：${desc.slice(0, 60)}…`);
-                    record({ dir: "recv-image", msgId: evt.msgId, file: path.basename(imgPath), desc: desc.slice(0, 200) });
-                } else {
-                    runtime.alert("recv-image-miss", "warn", "收到图片但看图失败，已按文字处理");
-                }
-            }
+        // 图片 / 文件：把"慢的看图、读文件"交给独立媒体队列（src/media.ts），
+        // 不占用主串行链；描述完成后由媒体队列合成一条"文本事件"再回主链处理与发送。
+        // 主链仍单线程（发送/记忆/LLM 不并发），只在 mediaDone 的合成事件上走正常文字流程。
+        if (!evt.mediaDone && cfg.imageVision !== false && (evt.imagePath || looksLikeImage(evt.text))) {
+            media.enqueueImage(evt, handleImpl);
+            return;
+        }
+        if (!evt.mediaDone && media.looksLikeFile(evt.text)) {
+            media.enqueueFile(evt, handleImpl);
+            return;
         }
 
         // P1.5：调模型前不落记忆——重试时就不会重复写入。先取既有历史，并去掉"上次失败遗留的同一条 user 尾巴"。
@@ -361,10 +331,10 @@ export function createEngine() {
         }
     }
 
-    return {
-        // 串行处理，避免同一时刻多条消息抢 UI 焦点。
-        // P1：入站先落库去重（同 msgId 只处理一次），处理完标记 done/failed。
-        handle(evt) {
+    // 串行处理，避免同一时刻多条消息抢 UI 焦点。
+    // P1：入站先落库去重（同 msgId 只处理一次），处理完标记 done/failed。
+    // P2：媒体（图片/文件）描述完成后，也用这个入口把"合成文本事件"重新塞回主链。
+    const handleImpl = (evt) => {
             const cfg = store.get();
             const expiresAt = Date.now() + Number(cfg.reply?.staleAfterMs ?? 300000);
             const key = String(evt?.msgId || `${evt?.kind}:${evt?.peerUin || evt?.groupId || ""}:${evt?.time || ""}`);
@@ -393,7 +363,10 @@ export function createEngine() {
                 });
             chain = job;
             return job;
-        },
+    };
+
+    return {
+        handle: handleImpl,
 
         // 启动时回放"落库了但没处理完"的入站（进程崩溃/重启遗留）：
         // 过期的标 expired（不回旧答案）；已经成功发过的标 done（不重复回）；其余重跑一次。
