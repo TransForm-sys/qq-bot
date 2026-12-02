@@ -158,7 +158,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\install-autostart.ps1
 
 1. **Windows 自动登录**（否则重启后停在登录界面，QQ/计划任务都不会运行）：
    在 VM 里以管理员身份运行 `tools\enable-autologon.ps1`，输入一次该账号的 Windows 密码（仅本机注册表保存，不上传）；`-Disable` 可关闭。仅建议用于专用 VM。
-   **注意**：Microsoft 账户日常用的是 6 位 PIN，**PIN 不能用于自动登录**——脚本检测到 MSA 会拒绝执行；请先把账户切换为本地账户并设置密码（设置 → 账户 → 账户信息 → 改用本地账户登录，QQ/文件/通知库都在同一用户配置文件里，不用重登 QQ），或改用 MSA 密码（可靠性较差）。
+   **注意**：Microsoft 账户日常用的是 6 位 PIN，**PIN 不能用于自动登录**——脚本检测到 MSA 会拒绝执行。两条路：
+   - 转本地账户（设置 → 账户 → 账户信息 → 改用本地账户登录；26H2 等新版本可能已移除该入口）；
+   - 或直接使用 MSA 模式：`enable-autologon.ps1 -Msa`，输入**微软账户密码**（不是 PIN）；脚本会先调用 Windows 登录接口验证密码，通过才写入 `DefaultDomainName=MicrosoftAccount`。前提是你知道/能重置该微软账户的密码。
 2. **Hyper-V 自动开机**：Hyper-V 管理器 → 选中 VM → 设置 → 管理 → 自动启动操作 → 选“如果以前在运行则自动启动”（需要宿主管理员）。
 3. **关闭增强会话模式**：Hyper-V 设置 → 增强会话模式策略 → 取消“允许增强会话模式”。增强会话本质是 RDP 会话，会停在锁屏/凭据界面，而且会让 QQ 离开 Console session 1——本项目的 UI 自动化必须运行在基本会话里。
 4. 可选：确认宿主机电源计划没有睡眠（VM 睡眠会导致通知与 bot 一起停摆）。
