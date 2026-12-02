@@ -48,6 +48,25 @@ CREATE TABLE IF NOT EXISTS meta (
   k TEXT PRIMARY KEY,
   v TEXT
 );
+CREATE TABLE IF NOT EXISTS memory (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_key TEXT NOT NULL,
+  role TEXT NOT NULL,
+  content TEXT NOT NULL,
+  ts INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_memory_key ON memory(session_key, id);
+CREATE TABLE IF NOT EXISTS kv (
+  scope TEXT NOT NULL,
+  k TEXT NOT NULL,
+  v TEXT,
+  ts INTEGER NOT NULL,
+  PRIMARY KEY(scope, k)
+);
+CREATE TABLE IF NOT EXISTS image_seen (
+  base TEXT PRIMARY KEY,
+  ts INTEGER NOT NULL
+);
 `);
 
 // 迁移：老库没有 next_attempt_at（P1.5 退避重试用）
@@ -75,6 +94,90 @@ for (const ddl of [
 // 不去盲目重发（可能已发出，避免重复；宁可极少数丢一条，也不重复刷屏）。
 db.prepare("UPDATE inbox SET status='new', updated_at=? WHERE status='processing'").run(Date.now());
 db.prepare("UPDATE outbox SET status='uncertain', error='crashed-in-send' WHERE status='sending'").run();
+
+export function getMeta(k: string): string | null {
+    try {
+        const r = db.prepare("SELECT v FROM meta WHERE k=?").get(k) as any;
+        return r ? String(r.v) : null;
+    } catch {
+        return null;
+    }
+}
+export function setMeta(k: string, v: string) {
+    try {
+        db.prepare("INSERT OR REPLACE INTO meta(k,v) VALUES(?,?)").run(k, String(v));
+    } catch {
+        /* ignore */
+    }
+}
+
+// 一次性把旧的 JSON 存储导入库（用 meta 标记防重复；旧文件保留不删）
+function migrateJson() {
+    if (getMeta("migrated:memory") !== "1") {
+        try {
+            const dir = path.join(DATA, "sessions");
+            if (fs.existsSync(dir)) {
+                for (const f of fs.readdirSync(dir).filter((x) => x.endsWith(".json"))) {
+                    const key = f.replace(/\.json$/, "");
+                    try {
+                        const arr = JSON.parse(fs.readFileSync(path.join(dir, f), "utf8"));
+                        if (Array.isArray(arr)) {
+                            for (const m of arr) {
+                                if (m && m.role) db.prepare("INSERT INTO memory(session_key,role,content,ts) VALUES(?,?,?,?)").run(key, String(m.role), String(m.content ?? ""), Date.now());
+                            }
+                        }
+                    } catch {
+                        /* 单个文件损坏忽略 */
+                    }
+                }
+            }
+        } catch {
+            /* ignore */
+        }
+        setMeta("migrated:memory", "1");
+    }
+    if (getMeta("migrated:kv") !== "1") {
+        try {
+            const dir = path.join(DATA, "plugins");
+            if (fs.existsSync(dir)) {
+                for (const f of fs.readdirSync(dir).filter((x) => x.endsWith(".json"))) {
+                    const scope = f.replace(/\.json$/, "");
+                    try {
+                        const o = JSON.parse(fs.readFileSync(path.join(dir, f), "utf8"));
+                        if (o && typeof o === "object") for (const [k, v] of Object.entries(o)) db.prepare("INSERT OR REPLACE INTO kv(scope,k,v,ts) VALUES(?,?,?,?)").run(scope, k, JSON.stringify(v), Date.now());
+                    } catch {
+                        /* skip */
+                    }
+                }
+            }
+        } catch {
+            /* ignore */
+        }
+        setMeta("migrated:kv", "1");
+    }
+    if (getMeta("migrated:cursor") !== "1") {
+        try {
+            const f = path.join(DATA, "receive-cursor.json");
+            if (fs.existsSync(f) && getMeta("receive-cursor") == null) setMeta("receive-cursor", fs.readFileSync(f, "utf8"));
+        } catch {
+            /* ignore */
+        }
+        setMeta("migrated:cursor", "1");
+    }
+    if (getMeta("migrated:image-seen") !== "1") {
+        try {
+            const f = path.join(DATA, "image-seen.json");
+            if (fs.existsSync(f)) {
+                const o = JSON.parse(fs.readFileSync(f, "utf8"));
+                if (o && typeof o === "object") for (const [b, ts] of Object.entries(o)) db.prepare("INSERT OR REPLACE INTO image_seen(base,ts) VALUES(?,?)").run(b, Number(ts) || 0);
+            }
+        } catch {
+            /* ignore */
+        }
+        setMeta("migrated:image-seen", "1");
+    }
+}
+migrateJson();
 
 export function enqueueInbox(evt: any, msgKey: string, expiresAt: number): { inserted: boolean; id: number } {
     const now = Date.now();
@@ -287,6 +390,84 @@ export function stats() {
         return { inbox, outbox, file: FILE };
     } catch {
         return { inbox: [], outbox: [], file: FILE };
+    }
+}
+
+// —— memory / kv / image_seen 低层读写 ——
+export function memRows(key: string) {
+    try {
+        return db.prepare("SELECT id, role, content FROM memory WHERE session_key=? ORDER BY id").all(key) as any[];
+    } catch {
+        return [];
+    }
+}
+export function memInsert(key: string, role: string, content: string) {
+    try {
+        db.prepare("INSERT INTO memory(session_key,role,content,ts) VALUES(?,?,?,?)").run(key, role, content, Date.now());
+    } catch {
+        /* ignore */
+    }
+}
+export function memDeleteIds(ids: number[]) {
+    if (!ids.length) return;
+    try {
+        const stmt = db.prepare("DELETE FROM memory WHERE id=?");
+        for (const id of ids) stmt.run(id);
+    } catch {
+        /* ignore */
+    }
+}
+export function memKeys(): string[] {
+    try {
+        return (db.prepare("SELECT DISTINCT session_key k FROM memory").all() as any[]).map((r) => String(r.k));
+    } catch {
+        return [];
+    }
+}
+export function kvAll(scope: string) {
+    const out: Record<string, any> = {};
+    try {
+        for (const r of db.prepare("SELECT k, v FROM kv WHERE scope=?").all(scope) as any[]) {
+            try {
+                out[r.k] = JSON.parse(r.v);
+            } catch {
+                out[r.k] = r.v;
+            }
+        }
+    } catch {
+        /* ignore */
+    }
+    return out;
+}
+export function kvSet(scope: string, k: string, v: any) {
+    try {
+        db.prepare("INSERT OR REPLACE INTO kv(scope,k,v,ts) VALUES(?,?,?,?)").run(scope, k, JSON.stringify(v), Date.now());
+    } catch {
+        /* ignore */
+    }
+}
+export function kvDel(scope: string, k: string) {
+    try {
+        db.prepare("DELETE FROM kv WHERE scope=? AND k=?").run(scope, k);
+    } catch {
+        /* ignore */
+    }
+}
+export function seenGet(base: string): number {
+    try {
+        const r = db.prepare("SELECT ts FROM image_seen WHERE base=?").get(base) as any;
+        return r ? Number(r.ts) || 0 : 0;
+    } catch {
+        return 0;
+    }
+}
+export function seenSet(base: string, ts: number) {
+    try {
+        db.prepare("INSERT OR REPLACE INTO image_seen(base,ts) VALUES(?,?)").run(base, ts);
+        const c = Number((db.prepare("SELECT COUNT(*) c FROM image_seen").get() as any)?.c || 0);
+        if (c > 500) db.prepare("DELETE FROM image_seen WHERE base IN (SELECT base FROM image_seen ORDER BY ts ASC LIMIT ?)").run(c - 300);
+    } catch {
+        /* ignore */
     }
 }
 

@@ -13,6 +13,7 @@ import { pathToFileURL } from "node:url";
 import { ROOT, store } from "./config.ts";
 import { chat as llmChat } from "./llm.ts";
 import { runtime } from "./runtime.ts";
+import * as db from "./db.ts";
 
 const DIR = path.join(ROOT, "plugins");
 const KV_DIR = path.join(ROOT, "data", "plugins");
@@ -35,35 +36,20 @@ function ensureDirs() {
 }
 
 function kvFor(name) {
-    const file = path.join(KV_DIR, `${name}.json`);
-    const read = () => {
-        try {
-            return JSON.parse(fs.readFileSync(file, "utf8"));
-        } catch {
-            return {};
-        }
-    };
-    const write = (o) => {
-        fs.mkdirSync(KV_DIR, { recursive: true });
-        fs.writeFileSync(file, JSON.stringify(o, null, 1));
-    };
+    // P2：插件 KV 存 node:sqlite 的 kv 表（scope=插件名）；旧 data/plugins/*.json 由 db 一次性迁入。
     return {
         get: (k, dflt) => {
-            const o = read();
+            const o = db.kvAll(name);
             return k in o ? o[k] : dflt;
         },
         set: (k, v) => {
-            const o = read();
-            o[k] = v;
-            write(o);
+            db.kvSet(name, k, v);
             return v;
         },
         del: (k) => {
-            const o = read();
-            delete o[k];
-            write(o);
+            db.kvDel(name, k);
         },
-        all: read
+        all: () => db.kvAll(name)
     };
 }
 

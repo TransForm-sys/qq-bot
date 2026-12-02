@@ -20,6 +20,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { runtime } from "./runtime.ts";
+import * as db from "./db.ts";
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const tmpDir = path.join(root, "data", "wpn-live");
@@ -176,25 +177,25 @@ const SEEN_CAP = 500;
 // 之前的行为是启动即把 lastId 设成库里 MAX(Id)，于是任何一次重启都会静默吞掉
 // 停机窗口内到达的消息（实测 01:12:54 的 toast 就是这样丢的 —— 通知在库里躺着，
 // 机器人重启后把它当历史跳过了）。超出 reply.staleAfterMs 的仍然只归档不回复。
-const cursorPath = path.join(root, "data", "receive-cursor.json");
-
+// P2：接收游标存 node:sqlite 的 meta 表（key=receive-cursor）；旧的 data/receive-cursor.json 由 db 一次性迁入。
 function readCursor() {
     try {
-        const j = JSON.parse(fs.readFileSync(cursorPath, "utf8"));
-        if (Number.isFinite(Number(j.lastId)) && j.lastFt != null) {
-            return { lastId: Number(j.lastId), lastFt: filetimeOf(j.lastFt) };
+        const s = db.getMeta("receive-cursor");
+        if (s) {
+            const j = JSON.parse(s);
+            if (Number.isFinite(Number(j.lastId)) && j.lastFt != null) {
+                return { lastId: Number(j.lastId), lastFt: filetimeOf(j.lastFt) };
+            }
         }
     } catch {
-        /* 没有游标 / 文件损坏都退回"不回放历史" */
+        /* 没有游标 / 损坏都退回"不回放历史" */
     }
     return null;
 }
 
 function writeCursor(lastId, lastFt) {
     try {
-        const tmp = cursorPath + ".tmp";
-        fs.writeFileSync(tmp, JSON.stringify({ lastId, lastFt: String(lastFt), at: Date.now() }));
-        fs.renameSync(tmp, cursorPath);
+        db.setMeta("receive-cursor", JSON.stringify({ lastId, lastFt: String(lastFt), at: Date.now() }));
     } catch {
         /* 游标写不进去只影响"重启后补收"，不该拖垮接收 */
     }

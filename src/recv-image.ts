@@ -13,61 +13,21 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { store } from "./config.ts";
+import * as db from "./db.ts";
 
 // 单张图的上限。DeepSeek 的请求体上限是 48 MiB，base64 会膨胀 4/3，
 // 8 MiB 原图 -> 约 10.7 MiB 编码后，留足余量。
 const MAX_BYTES = 8 * 1024 * 1024;
 
-const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
-const SEEN_FILE = path.join(root, "data", "image-seen.json");
-
-// 已处理的图片（md5 -> 处理时间秒）。同一张图有 _0/_720 两个文件，
-// 但 md5 相同，所以用 md5 做键：任何一个版本被处理过，另一个版本也不会再触发一次。
-let seen: Record<string, number> | null = null;
-let flushTimer: any = null;
-
-function loadSeen(): Record<string, number> {
-    if (!seen) {
-        try {
-            const j = JSON.parse(fs.readFileSync(SEEN_FILE, "utf8"));
-            seen = j && typeof j === "object" ? j : {};
-        } catch {
-            seen = {};
-        }
-    }
-    return seen;
-}
-
-function flushSeenSoon() {
-    if (flushTimer) return;
-    flushTimer = setTimeout(() => {
-        flushTimer = null;
-        try {
-            const s = loadSeen();
-            const keys = Object.keys(s);
-            if (keys.length > 400) {
-                // 只留最近 300 张（value 是落盘秒，越新越大）
-                keys.sort((a, b) => s[b] - s[a]);
-                for (const k of keys.slice(300)) delete s[k];
-            }
-            fs.mkdirSync(path.dirname(SEEN_FILE), { recursive: true });
-            fs.writeFileSync(SEEN_FILE, JSON.stringify(s));
-        } catch {
-            /* 写不进去不影响收发，下次再写 */
-        }
-    }, 300);
-    flushTimer.unref?.();
-}
-
+// 已处理的图片（md5 -> 处理时间秒），存 node:sqlite 的 image_seen 表（P2 从 data/image-seen.json 迁入）。
+// 同一张图有 _0/_720 两个文件，md5 相同，用 md5 做键：任一版处理过，另一版不再触发。
 export function isSeen(key: string) {
-    return !!loadSeen()[key];
+    return db.seenGet(key) > 0;
 }
 
 export function markSeen(key: string) {
-    loadSeen()[key] = Math.floor(Date.now() / 1000);
-    flushSeenSoon();
+    db.seenSet(key, Math.floor(Date.now() / 1000));
 }
 
 function monthDir(atMs: number) {
@@ -243,7 +203,7 @@ export async function waitForImage(uin, atMs, tries = 4) {
     // 兜底：处理"同一张图重发"（QQ 不重写缩略图，时间窗必对不上）
     const row = newestThumb(uin, atMs);
     if (row) {
-        const seenAt = (loadSeen()[row.base] || 0) * 1000;
+        const seenAt = db.seenGet(row.base) * 1000;
         if (Date.now() - seenAt > 30000 && Date.now() - row.mtime < 2 * 3600 * 1000) {
             markSeen(row.base);
             return row.path;

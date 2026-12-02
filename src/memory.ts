@@ -1,20 +1,13 @@
-// 每会话记忆：data/sessions/<key>.json
+// 每会话记忆：存在 node:sqlite 的 bot.db `memory` 表（P2 从 data/sessions/*.json 迁入）。
 //
 // 两重上限（消除 R-116 会话超长静默死亡）：
 //   1) 条数上限 CAP
 //   2) token 预算（默认 3000）：从最旧的开始丢，保证喂给模型的上下文不会撑爆
 // 只按条数截断是不够的：40 条长消息轻松超过 8k token，模型直接返回 400，
 // 之后这个会话就再也不回了，而且日志里只有一条 llm-error。
-import fs from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
+import * as db from "./db.ts";
 
-const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
-const dir = path.join(root, "data", "sessions");
-fs.mkdirSync(dir, { recursive: true });
 const CAP = 40;
-
-const file = (key) => path.join(dir, key.replace(/[^\w.-]/g, "_") + ".json");
 
 // 粗略 token 估算：中日韩字符约 1.6 字/token，其余约 4 字符/token。
 // 不追求精确，只要能把"必然超限"的上下文压下去。
@@ -33,50 +26,49 @@ export function estTokens(text) {
 }
 
 export function load(key) {
-    try {
-        return JSON.parse(fs.readFileSync(file(key), "utf8"));
-    } catch {
-        return [];
-    }
+    return db.memRows(key).map((r) => ({ role: r.role, content: r.content }));
 }
 
 export function append(key, role, content, budgetTokens = 3000) {
-    const h = load(key);
-    h.push({ role, content });
-    while (h.length > CAP) h.shift();
+    db.memInsert(key, role, content);
+    const rows = db.memRows(key);
+    const del = [];
+    while (rows.length > CAP) {
+        del.push(rows[0].id);
+        rows.shift();
+    }
     if (budgetTokens > 0) {
-        let total = h.reduce((n, m) => n + estTokens(m.content) + 4, 0);
+        let total = rows.reduce((n, m) => n + estTokens(m.content) + 4, 0);
         // 至少保留 2 条（上一轮问答），否则模型完全没有上下文
-        while (total > budgetTokens && h.length > 2) {
-            const dropped = h.shift();
-            total -= estTokens(dropped.content) + 4;
+        while (total > budgetTokens && rows.length > 2) {
+            const d = rows.shift();
+            del.push(d.id);
+            total -= estTokens(d.content) + 4;
         }
     }
-    // 原子写：直接覆盖时断电会留下半个 JSON，下次 load 返回 []，会话记忆静默清空
-    try {
-        const tmp = file(key) + ".tmp";
-        fs.writeFileSync(tmp, JSON.stringify(h, null, 1));
-        fs.renameSync(tmp, file(key));
-    } catch {
-        /* 磁盘异常不阻塞回复 */
-    }
-    return h;
+    if (del.length) db.memDeleteIds(del);
+    return rows.map((m) => ({ role: m.role, content: m.content }));
 }
 
 export function trimAll(budgetTokens = 3000) {
     let n = 0;
-    for (const f of fs.readdirSync(dir).filter((x) => x.endsWith(".json"))) {
-        const key = f.replace(/\.json$/, "");
-        const h = load(key);
-        if (!h.length) continue;
-        let total = h.reduce((s, m) => s + estTokens(m.content) + 4, 0);
-        const before = h.length;
-        while (total > budgetTokens && h.length > 2) {
-            const d = h.shift();
+    for (const key of db.memKeys()) {
+        const rows = db.memRows(key);
+        if (!rows.length) continue;
+        const del = [];
+        let total = rows.reduce((s, m) => s + estTokens(m.content) + 4, 0);
+        while (rows.length > CAP) {
+            del.push(rows[0].id);
+            total -= estTokens(rows[0].content) + 4;
+            rows.shift();
+        }
+        while (total > budgetTokens && rows.length > 2) {
+            const d = rows.shift();
+            del.push(d.id);
             total -= estTokens(d.content) + 4;
         }
-        if (h.length !== before) {
-            fs.writeFileSync(file(key), JSON.stringify(h, null, 1));
+        if (del.length) {
+            db.memDeleteIds(del);
             n += 1;
         }
     }

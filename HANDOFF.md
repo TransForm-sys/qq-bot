@@ -2991,3 +2991,15 @@ lastInbox {"id":1,"status":"done","msg_key":"s26-..."}
 - **未做**：memory / 插件 KV / 游标 / image-seen 入库；多段回复若"部分成功部分失败"会整条重发（`splitSegments=1` 默认下不涉及）。
 
 > 一句话（P2）：**"收 → 生成 → 发"三段现在都有持久化兜底：收(去重/崩溃恢复) + 生成(LLM 失败退避重试) + 发(outbox 失败重发)，且都不会重复。**
+
+### 38.7 P2 收尾：memory / 插件 KV / 接收游标 / image-seen 入库
+
+- **表**：`db.ts` 增 `memory(session_key,role,content,ts)`、`kv(scope,k,v,ts)`、`image_seen(base,ts)`；`migrateJson()` 一次性把旧 `data/sessions/*.json`、`data/plugins/*.json`、`data/receive-cursor.json`、`data/image-seen.json` 导入（`meta` 打 `migrated:*` 标记防重复；**旧文件保留不删**，作兜底）。
+- **memory.ts**：`load/append/trimAll` 改为读写 `memory` 表，**保留**原来的「条数 CAP=40 + token 预算」裁剪语义，接口不变。
+- **plugins.ts**：`kvFor` 改存 `kv` 表（scope=插件名）。
+- **recv-notify.ts**：接收游标改存 `meta.receive-cursor`。
+- **recv-image.ts**：`isSeen/markSeen` 改读写 `image_seen` 表（即时写；>500 行裁剪到 300）。
+- **验证**：迁移后 `memory=43`、`kv(anti-repeat)=1`、`image_seen=1`、`receive-cursor` 已导入；`test-s26` 后 `memory` 新增 user/assistant 行（id 44/45）走 DB、回复正常；inbox 正常增长。
+- **结果**：`data/*.json` 不再是权威存储，全部收进 `bot.db`（WAL）；旧 JSON 保留但不读。
+
+> 一句话（P2 收尾）：**消息/队列/记忆/KV/游标/图片去重全部在 `data/bot.db`（零依赖 `node:sqlite`）；P1 / P1.5 / P2 的持久化底座完成。**
