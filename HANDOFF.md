@@ -3003,3 +3003,43 @@ lastInbox {"id":1,"status":"done","msg_key":"s26-..."}
 - **结果**：`data/*.json` 不再是权威存储，全部收进 `bot.db`（WAL）；旧 JSON 保留但不读。
 
 > 一句话（P2 收尾）：**消息/队列/记忆/KV/游标/图片去重全部在 `data/bot.db`（零依赖 `node:sqlite`）；P1 / P1.5 / P2 的持久化底座完成。**
+
+---
+
+## 39. 2026-12-01 第二阶段：QQ 接入稳定性整合（进程内统一巡检）
+
+> 目标：把散在 `watchdog / recover / heartbeat / doctor` 的信号**收敛成进程内每 60s 一次的巡检**并进 WebUI；对**安全可自愈**的项在进程内处理，**危险动作只告警**交给外部 watchdog——避免两个"重启者"打架。
+
+### 39.1 组成
+
+| 文件 | 作用 |
+|---|---|
+| `tools/guard.ps1`（新，只读） | 输出一行 JSON：QQ 进程数、bot-pid 是否存活/是否 QQ、bot 窗口状态（visible/minimized/hidden/missing）。**由 bot 进程 spawn、跑在 session1，因此能看到真实窗口**（SSH/session0 看不到） |
+| `src/guard.ts`（新） | 每 60s 巡检：心跳新鲜度（heartbeat mtime）、QQ、绑定、窗口、接收器连续失败、队列积压（inbox retry/failed、outbox failed）；更新 `runtime.guard`；异常走 `runtime.alert` |
+| `src/runtime.ts` | 新增 `guard` 字段并进 `/api/state`（WebUI 概览可见/可扩展卡片） |
+| `src/index.ts` | 启动时 `startGuard({ restartReceiver })` |
+
+### 39.2 自愈边界（关键）
+
+- **进程内自动做**：仅「通知库连续读失败 ≥8 次 → 重建接收器」（可重入、带 60s 冷却）。
+- **只告警、交给外部**：QQ 未运行、bot-pid 失效、窗口丢失 —— 由 `watchdog.ps1` / `recover.ps1` 执行拉起/重绑/恢复，guard 不重复动手。
+- **失败自愈沿用已有**：UI 发送失败（send-ui 内部重试 + outbox 重发）、LLM 失败（P1.5 退避重试）、发送互斥（engine 串行链）。
+
+### 39.3 覆盖规划图的第二阶段
+
+- 通知监听异常自动恢复 → 接收器重建（进程内）
+- QQ 意外退出自动拉起 → guard 告警 + 外部 watchdog 执行
+- QQ 登录状态监测 → 通知 handler 每轮重查（recv-notify）+ guard 进程/窗口信号
+- 窗口状态异常自动修复 → ui-rect 自愈 + guard 告警
+- UI 操作失败自动恢复 → send-ui 重试 + outbox 重发
+- 发送过程互斥 → engine 串行链（单消费者）
+
+### 39.4 验证（VM 实测）
+
+```
+tools\guard.ps1 (session0) -> {"qq":8,"botPidAlive":true,"botPidIsQQ":true,"window":"missing"}   # session0 看不到会话1窗口，符合预期
+bot 内首次巡检 (session1)  -> guard={"ok":true,"checks":{"qq":8,"botPidAlive":true,"botPidIsQQ":true,"window":"minimized","hbAgeMs":~16s,"recvStreak":0,"focusFails":0,"queue":{"inboxRetry":0,"inboxFailed":0,"outboxFailed":0}}}，alerts=[]
+```
+→ 进程内能正确看到「窗口=最小化」、队列 0 积压、无误报。
+
+> 一句话：**第二阶段把"黑盒掉线"变成可观测：每 60s 统一巡检（QQ/绑定/窗口/接收器/队列）进 WebUI，安全项自愈、危险项交 watchdog。**

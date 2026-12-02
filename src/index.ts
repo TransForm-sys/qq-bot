@@ -10,6 +10,7 @@ import { plugins } from "./plugins.ts";
 import { startWebui } from "./webui.ts";
 import { runtime } from "./runtime.ts";
 import { startHeartbeat } from "./heartbeat.ts";
+import { startGuard } from "./guard.ts";
 import { parkIfConfigured } from "./send-ui.ts";
 
 // 接收器拿到的是 live 视图：配置热更新后无需重启进程，下一轮 tick 就用新值
@@ -81,6 +82,15 @@ setInterval(() => {
     engine.pumpRetries().catch(() => {});
     engine.pumpOutbox().catch(() => {});
 }, 10000).unref?.();
+
+// P2：进程内统一健康巡检（每 60s）：QQ / 绑定 / 窗口 / 接收器 / 队列。
+// 只有「接收器连续读失败」在进程内自动重建；QQ 拉起/进程重启等交给外部 watchdog。
+startGuard({
+    restartReceiver: async () => {
+        receiver?.stop?.();
+        bootReceiver();
+    }
+});
 
 // 启动后把 QQ 窗口收回托盘。recover.ps1 -RestoreWindow 会把它摆到前台，
 // 而 QQ 在窗口处于前台时不产生系统通知 —— 接收路径全靠通知，不收回去就一直聋。

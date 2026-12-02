@@ -63,6 +63,8 @@ export const runtime = {
         sendingSince: 0,
         lastSendAt: 0
     },
+    // P2：进程内统一巡检结果（QQ 进程 / 绑定 / 窗口 / 接收器 / 队列），由 src/guard.ts 周期更新
+    guard: { at: 0, ok: null, checks: null },
 
     event(evt) {
         this.counters.in += 1;
@@ -178,6 +180,7 @@ export function snapshot() {
         receiver: { ...runtime.receiver },
         receiverHealth: { ...runtime.receiverHealth },
         sendHealth: { ...runtime.sendHealth },
+        guard: runtime.guard,
         pidScan: { ...runtime.pidScan },
         actions: runtime.actions,
         alerts: runtime.alerts
