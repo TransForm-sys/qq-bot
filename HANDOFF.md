@@ -2918,4 +2918,10 @@ dataline/{.thumb,.tmp}  msgbackup/temp  mmkv  log  log-cache  OnlineStatus  ams
 
 上传到 GitHub 时用 `git pull --allow-unrelated-histories` 合并了远程初始 README，**冲突标记 `<<<<<<< / ======= / >>>>>>>` 没清掉**，导致 README 的 mermaid 图在 GitHub 渲染失败（`Parse error ... <<<<<<< HEAD`）。本次把 `README.md` / `HANDOFF.md` 换回干净版本（无冲突标记），mermaid 恢复渲染。
 
+补充（本轮修复续）：
+
+1. **冲突标记不止 README/HANDOFF**：那次 `git pull` 也把 `<<<<<<<` 写进了 `src/engine.ts`、`src/recv-image-watch.ts` 等**代码文件**（GitHub 上的代码因此不可用）。已**整体用干净源码覆盖**，提交 `6af7e03`（README/HANDOFF）与 `1df1541`（src/tools 等）。
+2. **还有 mermaid 语法问题**：去掉冲突标记后仍报 `Unable to render rich display`——原图边标签写成了 `|"…"|`（带引号）、虚线带字用了非标准的 `-.文字.->`、还有 `<br/>` 与 `→` 等特殊符。已改成标准写法 `-->|文字|` 与 `-.->|文字|`、去掉 `<br/>` 与特殊符号，提交 `51123e6`，GitHub 可正常渲染。
+3. 教训：`git pull` 出冲突要**先删标记、改对再 `git add`**；mermaid 边标签统一用 `-->|文字|` / `-.->|文字|`，标签里别加引号、别用 `<br/>`。
+
 > 一句话：**图片三处修复（自动路径 / 重发兜底 / 监视让路 + 保留配文）+ 打开联网开关；GitHub 上 README 的冲突残留也一并清理。**
