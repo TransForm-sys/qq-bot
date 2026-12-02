@@ -11,6 +11,7 @@ import { startWebui } from "./webui.ts";
 import { runtime } from "./runtime.ts";
 import { startHeartbeat } from "./heartbeat.ts";
 import { startGuard } from "./guard.ts";
+import { startOps } from "./ops.ts";
 import { parkIfConfigured } from "./send-ui.ts";
 
 // 接收器拿到的是 live 视图：配置热更新后无需重启进程，下一轮 tick 就用新值
@@ -91,6 +92,9 @@ startGuard({
         bootReceiver();
     }
 });
+
+// 第四阶段运维：每日 bot.db 备份（留 7 份）+ 每日运行报告（data/reports/）。
+startOps();
 
 // 启动后把 QQ 窗口收回托盘。recover.ps1 -RestoreWindow 会把它摆到前台，
 // 而 QQ 在窗口处于前台时不产生系统通知 —— 接收路径全靠通知，不收回去就一直聋。

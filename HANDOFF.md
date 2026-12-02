@@ -3091,3 +3091,19 @@ bot 内首次巡检 (session1)  -> guard={"ok":true,"checks":{"qq":8,"botPidAliv
 - **已知边界**：文件识别仅在消息文本含 `[文件]` 标记时触发（toast 对文件的实际形态未逐版本核对）；多图/复杂媒体未覆盖。
 
 > 一句话（第三阶段·第二批）：**图片看图 / 文件读取移到独立媒体队列，完成后合成文本回主链——不阻塞其它消息，图片两通道自动去重。**
+
+---
+
+## 42. 第四阶段运维：每日备份 + 运行报告
+
+> 其余运维项已具备：开机自启（`install-autostart.ps1`）、心跳（`heartbeat.ts`）、异常日志（`runtime.alerts` / `alerts.jsonl` / `bot.jsonl`）、WebUI 监控。本阶段只补最后两块。
+
+- **`src/ops.ts`（新）**：
+  - **备份**：`VACUUM INTO data/backups/bot-YYYY-MM-DD.db`（一致性快照，不扰动运行库）；启动 45s 后一次 + 每 24h；**保留最近 7 份**自动清理。
+  - **日报**：写 `data/reports/YYYY-MM-DD.md`（今日收发数 / 队列待重试与失败 / 累计计数 / 当前告警 / 回复最多会话 / 最近备份）；启动 20s 后一次 + 每小时检查跨天生成新一天。
+  - 结果写 `runtime.report` / `runtime.lastBackup` → 进 `/api/state`（WebUI 可读）。
+- **`db.ts`**：`dailyStats(since)`（当日统计）+ `backupTo(file)`（VACUUM INTO）。
+- **验证（VM）**：重启 50s 后 → `data/backups/bot-2026-12-02.db`（86KB）、`data/reports/2026-12-02.md`（今日 15 收 / 13 回；回复最多 TransForm / probe；队列 0）；`/api/state` 的 `bot.report` / `bot.lastBackup` 正确。
+- **边界**：日报是滚动文件（当天多次覆盖，午夜前后最后一次近似完整）；备份固定保留 7 份。
+
+> 一句话：**运维补齐最后两块——每日备份（留 7 份）+ 每日运行报告；配合已有的自启/心跳/告警/WebUI 监控，四阶段规划全部落地。**

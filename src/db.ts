@@ -471,4 +471,30 @@ export function seenSet(base: string, ts: number) {
     }
 }
 
+// 当日统计（运营报告用）：入站数 / 成功发送数 / 失败 / 待重试 / 回复最多会话
+export function dailyStats(sinceTs: number) {
+    try {
+        const inboxIn = Number((db.prepare("SELECT COUNT(*) c FROM inbox WHERE created_at>=?").get(sinceTs) as any)?.c || 0);
+        const out = Number((db.prepare("SELECT COUNT(*) c FROM outbox WHERE status='sent' AND sent_at>=?").get(sinceTs) as any)?.c || 0);
+        const failedIn = Number((db.prepare("SELECT COUNT(*) c FROM inbox WHERE status='failed' AND updated_at>=?").get(sinceTs) as any)?.c || 0);
+        const retryNow = Number((db.prepare("SELECT COUNT(*) c FROM inbox WHERE status='retry'").get() as any)?.c || 0);
+        const outboxFailed = Number((db.prepare("SELECT COUNT(*) c FROM outbox WHERE status='failed'").get() as any)?.c || 0);
+        const top = db.prepare("SELECT COALESCE(target,'') t, COUNT(*) c FROM outbox WHERE status='sent' AND sent_at>=? GROUP BY target ORDER BY c DESC LIMIT 5").all(sinceTs) as any[];
+        return { inboxIn, out, failedIn, retryNow, outboxFailed, topTargets: top.map((x) => ({ target: String(x.t), c: Number(x.c) })) };
+    } catch {
+        return { inboxIn: 0, out: 0, failedIn: 0, retryNow: 0, outboxFailed: 0, topTargets: [] as any[] };
+    }
+}
+
+// 用 VACUUM INTO 做一致性快照（目标存在会失败，调用方先删）
+export function backupTo(file: string): boolean {
+    try {
+        db.exec("VACUUM INTO '" + String(file).replace(/'/g, "''") + "'");
+        return true;
+    } catch (e) {
+        console.error("[db] backup failed:", String(e).slice(0, 120));
+        return false;
+    }
+}
+
 export const dbFile = FILE;
