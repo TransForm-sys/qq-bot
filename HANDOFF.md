@@ -3269,9 +3269,14 @@ bot 内首次巡检 (session1)  -> guard={"ok":true,"checks":{"qq":8,"botPidAliv
 2. **Hyper-V 自动开机**（宿主机，管理员）：
    - Hyper-V 管理器 → VM → 设置 → 管理 → 自动启动操作 → "如果以前在运行则自动启动"（或始终启动）。
 3. **宿主机电源**：确认宿主不会睡眠；VM 内已 `powercfg /change standby-timeout-ac 0` + `hibernate off`（§45）。
-4. 登录后链路：QQ（Run 键）→ `QQBotRun`（AtLogOn）拉起 bot → `QQBotWatch`（每 2 分钟）兜底假死；MySQL 服务自动。
+4. **关闭增强会话模式**（宿主，管理员）：Hyper-V 设置 → 增强会话模式策略 → 取消“允许增强会话模式”。
+   - 增强会话 = RDP 会话：VM 启动会停在锁屏/凭据界面（自动登录不接管 RDP），且用户桌面变成 RDP 会话，QQ 不在 Console session 1，UI 自动化会失准。
+   - VM 内已额外关闭锁屏：`HKLM\SOFTWARE\Policies\Microsoft\Windows\Personalization\NoLockScreen=1`；屏保锁 `ScreenSaveActive=0 / ScreenSaverIsSecure=0`。
+5. 登录后链路：QQ（Run 键）→ `QQBotRun`（AtLogOn）拉起 bot → `QQBotWatch`（每 2 分钟）兜底假死；MySQL 服务自动。
 
 ### 46.4 验证
 
 - 脚本已部署到 VM 并做语法校验（未执行：需要用户在 VM 控制台输入密码）。
+  - **2026-12-02 回填**：用户已在 VM 内执行，`AutoAdminLogon=1`；`NoLockScreen=1`、屏保锁已关。
+- 用户反馈：Hyper-V 强制打开**增强会话**时会卡在锁屏。已确认方案：宿主机关闭“允许增强会话模式”，统一用基本会话（Console session 1）。
 - 待用户配置完成后重启 VM 验证：预期自动登录 → QQ 自动启动 → bot 在 1~2 分钟内上线并恢复收发；结果回填本节。
