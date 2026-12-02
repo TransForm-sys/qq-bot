@@ -12,6 +12,7 @@ import { store } from "./config.ts";
 import { runtime } from "./runtime.ts";
 import { readBmp, inkStats, diffPixels, blueRatio } from "./imgprobe.ts";
 import { execRaw } from "./exec.ts";
+import { ensureWindowBinding } from "./winfind.ts";
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const tools = path.join(root, "tools");
@@ -131,16 +132,26 @@ function currentPid() {
 
 // ui-rect 现在可能返回 ERR_* 错误码（fail-closed）。任何非 "L T W H" 的输出都必须中止发送，
 // 绝不能带着 NaN 坐标继续点鼠标 —— 那会点进别的窗口/别的 QQ 账号。
-async function rectOnce() {
+async function rectOnce(retried = false) {
     let s;
     try {
         s = (await ps("ui-rect.ps1", [])).trim();
     } catch (e) {
         const msg = String(e.message || e);
+        // PID 变了（改分辨率后增强会话重连 / QQ 重启）：先自动查找主窗口并重绑，再重试一次。
+        // 只改 data/bot-pid.txt，不动鼠标，安全。
+        if (!retried && /ERR_BOT_PID_GONE|ERR_BOT_PID_NOT_QQ|ERR_NO_BOTPID|ERR_BAD_BOTPID/.test(msg)) {
+            const rb = await ensureWindowBinding("send");
+            if (rb.changed) {
+                lastTarget = null;
+                lastPid = currentPid();
+                return await rectOnce(true);
+            }
+        }
         // 连续前台化失败是"锁屏 / 全屏程序占用 / 窗口进托盘"的间接指标（R-30）
         if (/ERR_FOCUS_FAILED|ERR_BOT_WINDOW_MISSING|ERR_WINDOW_TOO_SMALL/.test(msg)) runtime.noteFocusFail();
         if (/ERR_BOT_PID_GONE|ERR_BOT_PID_NOT_QQ|ERR_NO_BOTPID|ERR_BAD_BOTPID/.test(msg)) {
-            runtime.alert("send-binding", "error", `窗口绑定失效：${msg.slice(0, 160)} -> 重跑 tools\\recover.ps1（或双击启动器）`);
+            runtime.alert("send-binding", "error", `窗口绑定失效且自动查找未成功：${msg.slice(0, 160)} -> 确认 QQ 已登录 / 跑 tools\\recover.ps1`);
         }
         throw e;
     }
@@ -320,7 +331,7 @@ async function ensureFocus() {
             }
         }
         if (/ERR_BOT_PID_GONE|ERR_NO_BOT_WINDOW|ERR_NO_BOTPID|ERR_BAD_BOTPID/.test(msg)) {
-            runtime.alert("send-binding", "error", `窗口绑定失效：${msg.slice(0, 160)} -> 重跑 tools\\recover.ps1（或双击启动器）`);
+            runtime.alert("send-binding", "error", `窗口绑定失效：${msg.slice(0, 160)} -> 会自动查找重绑；持续失败请确认 QQ 已登录 / 跑 tools\\recover.ps1`);
         }
         throw e;
     }
@@ -521,6 +532,7 @@ async function doSend(target, text, opts = {}) {
     const back = after && empty ? diffPixels(empty.img, after.img) : -1;
     if (after && back >= 0 && back <= Math.max(60, span * 0.4)) {
         await sleep(120);
+        clearSendAlerts();
         return;
     }
 
@@ -533,6 +545,7 @@ async function doSend(target, text, opts = {}) {
     if (retry && back2 >= 0 && back2 <= Math.max(60, span * 0.4)) {
         runtime.alert("send-retried", "warn", "首次点击发送未生效，已自动重试成功");
         await sleep(100);
+        clearSendAlerts();
         return;
     }
 
@@ -541,6 +554,13 @@ async function doSend(target, text, opts = {}) {
         `SEND_UNCONFIRMED target=${target} span=${span} back=${back} back2=${back2} noise=${noise} ` +
             `(截图见 data/ui/probe-*.bmp)`
     );
+}
+
+// 发送确认成功后清掉旧的发送类告警（之前失败/重试留下的横幅，不改会一直挂着）
+function clearSendAlerts() {
+    for (const code of ["send-no-chat", "send-no-input", "send-unconfirmed", "send-retry", "send-retried", "send-forced"]) {
+        runtime.clearAlert(code);
+    }
 }
 
 // 串行化所有发送，避免 UI 竞态

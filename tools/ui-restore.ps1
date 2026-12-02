@@ -58,6 +58,21 @@ public class RestoreWin {
 }
 "@
 
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class RestoreDpi {
+    [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr ctx);
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+    public static void Apply() {
+        // PER_MONITOR_AWARE_V2 = -4; 改分辨率/缩放后无需重启也能拿到物理坐标
+        try { if (SetProcessDpiAwarenessContext(new IntPtr(-4))) return; } catch {}
+        SetProcessDPIAware();
+    }
+}
+"@
+[RestoreDpi]::Apply()
+
 if (-not (Test-Path $botPidFile)) { Write-Output "ERR_NO_BOTPID"; exit 2 }
 $bp = [int](Get-Content $botPidFile -Raw).Trim()
 $p = Get-Process -Id $bp -ErrorAction SilentlyContinue

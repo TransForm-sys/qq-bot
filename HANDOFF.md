@@ -3149,5 +3149,49 @@ bot 内首次巡检 (session1)  -> guard={"ok":true,"checks":{"qq":8,"botPidAliv
 - **VM 实跑**：重启后 20s 生成日报（数据来自 MySQL），45s 完成备份 `bot-2026-12-02.json`（36,226 B，action=backup）；`guard.ok=true`、`botPidAlive=true`、`botPidIsQQ=true`、`window=minimized`；`lastError=null`、`alerts=[]`。
 - **韧性（Stop-Service MySQLBot 70s）**：guard 下一轮出现 `db-down` 告警（消息处理降级为不落库）；Start-Service 后下一轮告警自动清除；数据完好（inbox 16 / outbox 13 / memory 55 / kv 2 / image_seen 2）。
 - **待办**：真实 QQ 消息回归（收一条 → inbox/outbox 增长 → 正常回复）由用户配合完成，结果回填本节。
+  - **2026-12-02 回填**：真实入站 `toast-30`（18:29）已生成回复（outbox id=16），但发送被改分辨率引发的 DPI 事故打断；DPI 修复后 outbox id=17 真实发送成功，链路闭环。详见 §44。
 
 > 一句话：**业务库从 node:sqlite 整体迁到 MySQL 8.4——旧数据自动导入、调用全异步、备份改逻辑导出、故障可降级可告警；代价是多一个服务和 mysql2 依赖。**
+
+---
+
+## 44. 2026-12-02 窗口自愈：改分辨率 / QQ 重启后自动找窗口重绑
+
+### 44.1 现象与根因
+
+用户改了 VM 屏幕分辨率后，bot 窗口"找不见了"：发送连续失败（WebUI 告警 `send-no-chat` / `send-retry`），QQ 主窗口处于"托盘最小化 + 多个 159×27 小窗"的特殊状态。
+
+- **绑定失效不会自愈**：`data/bot-pid.txt` 里存的是 QQ 进程 PID；改分辨率 / 增强会话重连 / QQ 重启都可能换 PID。绑定失效后 `ui-rect.ps1` 直接返回 `ERR_BOT_PID_GONE`，旧代码只告警"重跑 recover.ps1"，不自动找。
+- **DPI 缩放漂移（真正的发送杀手）**：改分辨率后系统缩放变成 **125%（DPI=120）**。Node/PowerShell 默认 DPI-unaware：`GetWindowRect` 返回虚拟坐标 1087×704@358,102，真实物理窗口是 1359×880@448,128。鼠标点击和截屏都按物理像素执行，于是**每次点击都偏左上约 90×45px**：搜索框点空、S26 后判定不到蓝色发送按钮 → `SEND_NO_CHAT`。截图实拍能看到截取区域左上角混进了桌面/终端（窗口内容整体向右下偏移）。
+- **窗口被摆回前台**：改分辨率可能让最小化的 QQ 窗口重新变为 visible；QQ 只在"最小化/后台"时弹系统通知，窗口在前台期间接收会变聋，直到下一次发送后的自动收回。
+- **告警残留**：`send-no-chat` 这类告警成功后没有清除，横幅会一直挂着。
+
+### 44.2 实现
+
+- **`tools/find-qq.ps1`（新，纯只读扫描，无点击）**：枚举所有 QQ 进程的 `Chrome_WidgetWin_1` 顶层窗口，三级挑选：
+  1. 可见、非最小化、≥480×360 → 真正的聊天主窗；
+  2. ≥100px 宽 → 托盘/最小化后的主窗（最小化时 rect 是假的 159×27，只用来**认 PID**，不用于点击）；
+  3. 任意 `Chrome_WidgetWin_1` → 只剩托盘小泡时仍能认出主进程。
+  排除 `Chrome_WidgetWin_0` 宿主框；输出 JSON：`{ok,pid,hwnd,x,y,w,h,visible,minimized,mode,ambiguous,pids,boundPid,boundAlive,boundIsQQ,qq}`。
+- **`src/winfind.ts`（新）**：`ensureWindowBinding(reason)` —— 运行查找脚本；**只有当前绑定失效**（PID 没了 / 不是 QQ / 文件坏了）时才改写 `bot-pid.txt`（多 QQ 账号机器上不会误绑到另一个号）；换绑时删除 `data/ui-state.json`（旧 hwnd 作废）、清 `send-binding`/`guard-binding` 告警、记录 `winfind-rebind` 动作；8s 冷却。配置 `reply.autoBindWindow` 可关闭。
+- **`send-ui.ts`**：`rectOnce` 遇到 `ERR_BOT_PID_GONE / ERR_BOT_PID_NOT_QQ / ERR_NO_BOTPID / ERR_BAD_BOTPID` 时先自动重找并重试一次（同时清 `lastTarget`，避免把回复粘进"旧进程里以为开着的会话"）；发送最终确认成功后清掉 `send-no-chat / send-no-input / send-unconfirmed / send-retry / send-retried / send-forced` 这些旧告警。
+- **`guard.ts`**：每 60s 巡检发现绑定失效 → 自动重绑：成功记 `guard-rebind` 动作 + warn 告警，下一轮绑定健康后自动清除；失败保留 `guard-binding` 错误提示。另加"窗口被摆回前台"自愈：不在发送中、且**连续 2 次**巡检都是 `visible` → 自动收回最小化（给用户临时操作 QQ 留出窗口期），记 `guard-park` 动作；配置 `reply.autoParkVisible` 可关闭。
+- **`index.ts`**：启动 6s 时先 `ensureWindowBinding("startup")` 再 `parkIfConfigured()` —— 进程重启后即使 PID 已变也能先找回窗口再收回托盘。
+- **DPI 感知（关键修复）**：给所有会取窗口坐标 / 点鼠标 / 截屏的脚本（`executor.ps1`、`ui-rect / ui-click / ui-probe / ui-restore / ui-focus-ok / ui-gate.ps1`、`screenshot.ps1`、`find-qq.ps1`）加 `SetProcessDpiAwarenessContext(-4)`（PER_MONITOR_AWARE_V2，失败回退 `SetProcessDPIAware`）。从此 `GetWindowRect / SetCursorPos / CopyFromScreen` 全部使用物理像素，改分辨率或缩放比例后无需重启进程也能自适应。
+- **配置**：`DEFAULT_CONFIG.reply` 新增 `autoBindWindow: true`、`autoParkVisible: true`；`config.example.json` 同步。
+
+### 44.3 验证（VM）
+
+- `find-qq.ps1` 在 session 1 实测：`{"ok":true,"pid":11372,...,"mode":"parked","ambiguous":false,"pids":[11372]}` —— 托盘状态下也能正确认出主进程，不会误选 helper 进程。
+- **启动自愈**：把 `bot-pid.txt` 改成 `999999` 后重启 bot → 6s 内自动找回 `11372`，`/api/state` 出现 `winfind-rebind` 动作，`alerts=[]`。
+- **运行中自愈**：运行中再把绑定改成 `999999` → 下一轮 guard 自动重绑，动作 `guard-rebind: pid 999999 -> 11372`，`guard-rebind` 告警在绑定恢复后的下一轮自动清除。
+- **DPI 修复验证**：会话 1 实测 `dpi=120`；修复前 `ui-rect` 返回 `358 102 1087 704`（虚拟坐标），修复后返回 `448 128 1359 880`（物理坐标）。实拍截图从"左侧混入终端、顶部混入壁纸"变为与窗口完全对齐。
+- **发送回归（真实链路）**：注入一条 outbox 自检消息（id=17，目标 TransForm）→ bot 在 session 1 完成真实发送，状态 `sent`（`sent_at` 19:23:33，像素回执校验通过）。这同时验证了 DPI 修复后的“打开会话 → 粘贴 → 点发送 → 回执校验”全链路。
+- **自动收回**：用 `ui-rect.ps1` 把 QQ 窗口摆回前台后，两个巡检周期（约 2 分钟）触发 `guard-park` 动作（"窗口被摆回前台，已自动收回最小化"）。实测中窗口随后又被外部/用户操作摆回前台（符合"改分辨率后用户正在看 VM"的场景），guard 会按两轮周期继续收回；不需要时可在 config 里关 `autoParkVisible`。
+- **历史失败消息**：用户 18:29 的提问生成的回复（outbox id=16）因 DPI 事故连续 `SEND_NO_CHAT`，超过 `expires_at` 后标记为 `expired`（保留审计），不再重发。
+
+### 44.4 边界
+
+- 绑定的是"进程 PID"，具体窗口仍由 `ui-rect.ps1` 的"最大可见 + 恢复托盘"逻辑决定；最小化时的假 rect 不参与点击坐标。
+- 多 QQ 账号同时登录时 `ambiguous=true`：仍会选窗口最大者，但会在日志/动作里提示；可关闭 `autoBindWindow` 手工绑定。
+- 自动收回最长延迟约 2 分钟（两个巡检周期）；这段时间里窗口在前台收到的消息只有归档、没有通知（QQ 不弹 toast），属已知代价。

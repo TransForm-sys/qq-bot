@@ -13,6 +13,21 @@ public class WinRect {
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int n);
 }
 "@
+
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class ShotDpi {
+    [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr ctx);
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+    public static void Apply() {
+        // PER_MONITOR_AWARE_V2 = -4; 改分辨率/缩放后无需重启也能拿到物理坐标
+        try { if (SetProcessDpiAwarenessContext(new IntPtr(-4))) return; } catch {}
+        SetProcessDPIAware();
+    }
+}
+"@
+[ShotDpi]::Apply()
 # Bot instance only (fail closed: never screenshot another QQ instance).
 $botPidFile = Join-Path $root "data\bot-pid.txt"
 if (-not (Test-Path $botPidFile)) { Write-Output "ERR_NO_BOTPID"; exit 2 }

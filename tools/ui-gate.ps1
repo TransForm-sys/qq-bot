@@ -35,6 +35,21 @@ public class IdleGate {
 }
 "@
 
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class IdleDpi {
+    [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr ctx);
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+    public static void Apply() {
+        // PER_MONITOR_AWARE_V2 = -4; 改分辨率/缩放后无需重启也能拿到物理坐标
+        try { if (SetProcessDpiAwarenessContext(new IntPtr(-4))) return; } catch {}
+        SetProcessDPIAware();
+    }
+}
+"@
+[IdleDpi]::Apply()
+
 $idle = [IdleGate]::IdleMs()
 $fgPid = [IdleGate]::FgPid()
 

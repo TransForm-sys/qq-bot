@@ -6,6 +6,21 @@ if ($W -le 0 -or $H -le 0) { Write-Output "ERR_BAD_RECT ${W}x${H}"; exit 2 }
 if (-not $Out) { Write-Output "ERR_NO_OUT"; exit 2 }
 
 Add-Type -AssemblyName System.Drawing
+
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class ProbeDpi {
+    [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr ctx);
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+    public static void Apply() {
+        // PER_MONITOR_AWARE_V2 = -4; 改分辨率/缩放后无需重启也能拿到物理坐标
+        try { if (SetProcessDpiAwarenessContext(new IntPtr(-4))) return; } catch {}
+        SetProcessDPIAware();
+    }
+}
+"@
+[ProbeDpi]::Apply()
 try {
     $bmp = New-Object System.Drawing.Bitmap $W, $H, ([System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
     $g = [System.Drawing.Graphics]::FromImage($bmp)

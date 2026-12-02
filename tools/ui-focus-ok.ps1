@@ -34,6 +34,21 @@ public class FocusQ {
 }
 "@
 
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class FocusDpi {
+    [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr ctx);
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+    public static void Apply() {
+        // PER_MONITOR_AWARE_V2 = -4; 改分辨率/缩放后无需重启也能拿到物理坐标
+        try { if (SetProcessDpiAwarenessContext(new IntPtr(-4))) return; } catch {}
+        SetProcessDPIAware();
+    }
+}
+"@
+[FocusDpi]::Apply()
+
 if (-not (Test-Path $botPidFile)) { Write-Output "ERR_NO_BOTPID"; exit 3 }
 $raw = (Get-Content $botPidFile -Raw).Trim()
 if ($raw -notmatch '^[0-9]+$') { Write-Output "ERR_BAD_BOTPID $raw"; exit 3 }

@@ -16,6 +16,7 @@
 - **记得住**：会话记忆、防重复、免打扰
 - **持久化**：消息队列、会话记忆、插件 KV、接收游标、图片去重全部在 **MySQL 8.x**（库 `qqbot`，utf8mb4）——入站去重、崩溃不丢、发送审计；**模型/网络抖动自动退避重试、发送失败自动重发**（已发出的不重复）；首次启动自动导入旧 `data/bot.db`；MySQL 故障时降级为"不落库仍回复"
 - **稳定性自检**：进程内每 60s 巡检 QQ 进程 / 绑定 / 窗口 / 接收器 / 队列，异常进 WebUI 告警；接收器连续读失败自动重建（拉起 QQ/重绑等危险动作交外部 watchdog，避免互相抢重启）
+- **窗口自愈**：改分辨率 / QQ 重启后 PID 变化会让绑定失效——guard 每 60s 只读扫描 QQ 主窗口（session 1），失效时自动重绑 `data/bot-pid.txt`；窗口被意外摆回前台时自动收回（QQ 只有后台/最小化才弹通知）。发送链路遇到绑定失效也会先自动重找一次。所有 UI 脚本使用 **per-monitor v2 DPI 感知**，改分辨率/缩放后点击与截图坐标不会漂
 - **长期记忆**：私聊里明确说过的个人信息 / 偏好记入 MySQL，跨上下文窗口仍记得（内置插件 `long-memory`；群聊不启用，避免多人串事实）
 - **媒体独立队列**：看图 / 读文件在独立队列里做，完成后合成文本回主链——不阻塞其它消息；图片"通知/缩略图"两通道自动去重
 - **运维自愈**：每日逻辑备份业务库（`data/backups/bot-YYYY-MM-DD.json`，留 7 份）+ 每日运行报告（`data/reports/`）；开机自启 / 心跳 / 告警 / WebUI 监控已具备
@@ -185,7 +186,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\install-autostart.ps1
     "quietHours": { "enabled": false, "start": "23:30", "end": "08:00" },
     "staleAfterMs": 600000,     // 超过 10 分钟的积压消息不回复（只归档）
     "sendIdleMs": 45000,        // 你 45 秒没碰键鼠才允许抢前台发送（VM 里自动放行）
-    "sendMaxWaitMs": 600000     // 最多等 10 分钟，超时强行发
+    "sendMaxWaitMs": 600000,    // 最多等 10 分钟，超时强行发
+    "autoBindWindow": true,     // 改分辨率/QQ 重启后 PID 变了：自动找主窗口并重绑
+    "autoParkVisible": true     // 窗口被意外摆回前台时自动收回（前台时 QQ 不弹通知）
   },
   "models": { "default": "deepseek/deepseek-flash", "temperature": 0.8, "maxTokens": 512, "historyTokens": 3000 },
   "providers": [ { "id": "deepseek", "kind": "openai", "baseURL": "https://api.deepseek.com/v1", "apiKey": "sk-...", "models": ["deepseek-flash"] } ],
@@ -225,6 +228,7 @@ src/
   heartbeat.ts        心跳与健康信号
   db.ts               持久化数据库（MySQL/mysql2：inbox/outbox/meta/memory/kv/image_seen；旧库自动导入；逻辑备份）
   guard.ts            进程内每 60s 健康巡检（QQ / 绑定 / 窗口 / 接收器 / 队列）
+  winfind.ts          窗口自愈：扫描 QQ 主窗口，绑定失效时自动重写 data/bot-pid.txt
   media.ts            图片/文件独立处理队列（描述完成后合成文本回主链）
   ops.ts              每日逻辑备份（留 7 份）+ 每日运行报告
   dbcrypt.ts / recv-db.ts  历史遗留：NTQQ 库解密 / db 模式接收（已不推荐）
@@ -234,6 +238,7 @@ tools/                所有 PowerShell 辅助（必须 ASCII-only，见下）
   ui-rect / click / paste / clear / probe / restore / focus-ok …  单动作脚本 + 执行器回退目标
   doctor / recover / watchdog / install-autostart / session-state …  运维
   mysql-setup.ps1     MySQL 8.x 免安装部署（初始化 / 注册服务 / 建库建用户）
+  find-qq.ps1         只读扫描 QQ 主窗口（pid/hwnd/几何），窗口自愈用
   test-ask / selftest-send / test-plain / test-web / test-vision / mock-llm  调试与自检
 webui/                前端三件套（无构建、无框架）
 plugins/              示例插件

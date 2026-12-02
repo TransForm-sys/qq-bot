@@ -25,7 +25,9 @@
     "verifySend": true,
     "staleAfterMs": 600000,
     "sendIdleMs": 45000,
-    "sendMaxWaitMs": 600000
+    "sendMaxWaitMs": 600000,
+    "autoBindWindow": true,
+    "autoParkVisible": true
   },
   "models": {
     "default": "deepseek/deepseek-flash",

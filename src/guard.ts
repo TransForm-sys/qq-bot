@@ -15,9 +15,11 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { ROOT } from "./config.ts";
+import { ROOT, store } from "./config.ts";
 import { runtime } from "./runtime.ts";
 import * as db from "./db.ts";
+import { ensureWindowBinding } from "./winfind.ts";
+import { parkIfConfigured } from "./send-ui.ts";
 
 const HB = path.join(ROOT, "data", "heartbeat.json");
 const GUARD_PS = path.join(ROOT, "tools", "guard.ps1");
@@ -27,6 +29,7 @@ const RESTART_COOLDOWN_MS = 60000;
 
 let lastRestart = 0;
 let timer = null;
+let visibleStreak = 0; // 窗口连续被摆到前台的巡检次数（≥2 才自动收回，避开发送瞬间）
 
 function runGuardPs(): Promise<any> {
     return new Promise((resolve) => {
@@ -95,12 +98,24 @@ export function startGuard(opts: { restartReceiver?: () => Promise<any> | any } 
             runtime.clearAlert("guard-qq");
         }
 
-        // bot-pid 绑定
-        if (g && g.botPid > 0 && !g.botPidAlive) {
-            ok = false;
-            runtime.alert("guard-binding", "error", `bot-pid(${g.botPid}) 进程已不在：跑 recover.ps1 重绑`);
-        } else if (runtime.hasAlert("guard-binding")) {
-            runtime.clearAlert("guard-binding");
+        // bot-pid 绑定：失效时自动查找 QQ 主窗口并重绑（只读扫描 + 改文件，不动 UI）。
+        // 改屏幕分辨率 / 增强会话重连 / QQ 重启都会换 PID，这是"窗口找不见"的根因。
+        const bindInvalid = g && (g.botPid === 0 || !g.botPidAlive || !g.botPidIsQQ);
+        if (bindInvalid) {
+            const rb = await ensureWindowBinding("guard");
+            if (rb.changed) {
+                runtime.action("guard-rebind", true, `pid ${rb.from || "?"} -> ${rb.pid}`);
+                runtime.alert("guard-rebind", "warn", `窗口绑定失效，已自动查找并重绑 pid=${rb.pid}（改分辨率/QQ 重启后无需手动处理）`);
+            } else if (g.botPid > 0) {
+                ok = false;
+                runtime.alert("guard-binding", "error", `bot-pid(${g.botPid}) 已失效且自动查找未成功：确认 QQ 已登录 / 手工跑 tools\\recover.ps1`);
+            } else {
+                ok = false;
+                runtime.alert("guard-binding", "error", "没有窗口绑定且自动查找未成功：确认 QQ 已登录 / 手工跑 tools\\recover.ps1");
+            }
+        } else {
+            if (runtime.hasAlert("guard-binding")) runtime.clearAlert("guard-binding");
+            if (runtime.hasAlert("guard-rebind")) runtime.clearAlert("guard-rebind");
         }
 
         // 窗口丢失（pid 活着但找不到窗口）
@@ -109,6 +124,23 @@ export function startGuard(opts: { restartReceiver?: () => Promise<any> | any } 
             runtime.alert("guard-window", "warn", "bot 窗口不见了（发送时会自动恢复；持续出现跑 recover.ps1）");
         } else if (runtime.hasAlert("guard-window")) {
             runtime.clearAlert("guard-window");
+        }
+
+        // 窗口被摆回前台（改分辨率 / 增强会话重连 / 手动点了 QQ）时 QQ 不会弹通知 -> 接收变聋。
+        // 连续两次巡检都 visible 且不在发送中，才自动收回，避免和发送抢窗口。
+        if (g && checks.window === "visible" && !runtime.sendHealth.sending && store.get().reply?.autoParkVisible !== false) {
+            visibleStreak += 1;
+            if (visibleStreak >= 2) {
+                visibleStreak = 0;
+                try {
+                    await parkIfConfigured();
+                    runtime.action("guard-park", true, "窗口被摆回前台，已自动收回最小化");
+                } catch (e) {
+                    runtime.error("guard-park", e);
+                }
+            }
+        } else {
+            visibleStreak = 0;
         }
 
         // 接收器：连续读失败太久 -> 进程内重建（安全自愈；带冷却）

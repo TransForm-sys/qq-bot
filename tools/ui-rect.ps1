@@ -53,6 +53,21 @@ public class BotWin {
 }
 "@
 
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class BotWinDpi {
+    [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr ctx);
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+    public static void Apply() {
+        // PER_MONITOR_AWARE_V2 = -4; 改分辨率/缩放后无需重启也能拿到物理坐标
+        try { if (SetProcessDpiAwarenessContext(new IntPtr(-4))) return; } catch {}
+        SetProcessDPIAware();
+    }
+}
+"@
+[BotWinDpi]::Apply()
+
 # --- bind to bot instance (no fallback) ---
 if (-not (Test-Path $botPidFile)) { Write-Output "ERR_NO_BOTPID"; exit 2 }
 $raw = (Get-Content $botPidFile -Raw).Trim()

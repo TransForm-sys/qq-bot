@@ -50,6 +50,21 @@ public class Ex {
     }
 }
 "@
+
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class ExDpi {
+    [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr ctx);
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+    public static void Apply() {
+        // PER_MONITOR_AWARE_V2 = -4; 改分辨率/缩放后无需重启也能拿到物理坐标
+        try { if (SetProcessDpiAwarenessContext(new IntPtr(-4))) return; } catch {}
+        SetProcessDPIAware();
+    }
+}
+"@
+[ExDpi]::Apply()
 $root = Split-Path -Parent $PSScriptRoot
 $botPidFile = Join-Path $root 'data\bot-pid.txt'
 function GetBotPid {

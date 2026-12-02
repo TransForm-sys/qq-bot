@@ -32,7 +32,11 @@ export const DEFAULT_CONFIG = {
         // 0 = 关闭闸门（立刻发）；>0 = 等到用户连续这么多毫秒没碰键鼠再发。
         sendIdleMs: 45000,
         // 闸门最长等待；超过就强行发送（否则对方可能等一整天）
-        sendMaxWaitMs: 600000
+        sendMaxWaitMs: 600000,
+        // 窗口自愈：改分辨率 / QQ 重启后 PID 会变，自动扫描 QQ 主窗口并重绑（不点鼠标）；
+        // 窗口被意外摆回前台时每 60s 巡检会自动收回（QQ 只有最小化/后台时才弹通知）。
+        autoBindWindow: true,
+        autoParkVisible: true
     },
     models: {
         default: "",
