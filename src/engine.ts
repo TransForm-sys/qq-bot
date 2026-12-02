@@ -110,17 +110,17 @@ export function createEngine() {
         const sessionKey = evt?.kind === "group" ? `g-${evt.groupName || evt.groupId || ""}` : `p-${evt?.peerUin || ""}`;
         const expiresAt = Date.now() + Number(cfg.reply?.staleAfterMs ?? 300000);
         // P2：整条回复先落 outbox（pending）。发送成功->sent；失败->failed（send-ui 的失败都是"确认没发出"，可安全重发）。
-        const obId = db.addOutboxFull(currentInboxId || null, target, parts.join("\n\n"), expiresAt, openUrl, sessionKey);
+        const obId = await db.addOutboxFull(currentInboxId || null, target, parts.join("\n\n"), expiresAt, openUrl, sessionKey);
         try {
             for (let i = 0; i < parts.length; i++) {
                 await typingDelay(parts[i], cfg);
-                if (i === 0) db.markOutboxSending(obId);
+                if (i === 0) await db.markOutboxSending(obId);
                 await send(target, parts[i], { openUrl });
                 if (i < parts.length - 1) await sleep(320 + Math.random() * 380);
             }
-            db.markOutboxSent(obId);
+            await db.markOutboxSent(obId);
         } catch (e) {
-            db.markOutboxFailed(obId, String((e as any)?.message || e));
+            await db.markOutboxFailed(obId, String((e as any)?.message || e));
             throw e;
         }
         return parts;
@@ -220,7 +220,7 @@ export function createEngine() {
         }
 
         // P1.5：调模型前不落记忆——重试时就不会重复写入。先取既有历史，并去掉"上次失败遗留的同一条 user 尾巴"。
-        let prior = memory.load(key);
+        let prior = await memory.load(key);
         if (prior.length && prior[prior.length - 1].role === "user" && prior[prior.length - 1].content === userLine) {
             prior = prior.slice(0, -1);
         }
@@ -286,9 +286,9 @@ export function createEngine() {
 
         // 模型成功了才把这条 user 落进记忆（幂等：上一次重试已落过就不重复）
         try {
-            const h = memory.load(key);
+            const h = await memory.load(key);
             const last = h[h.length - 1];
-            if (!(last && last.role === "user" && last.content === userLine)) memory.append(key, "user", userLine, budget);
+            if (!(last && last.role === "user" && last.content === userLine)) await memory.append(key, "user", userLine, budget);
         } catch {
             /* 磁盘异常不阻塞回复 */
         }
@@ -314,7 +314,7 @@ export function createEngine() {
             const parts = await deliver(target, evt, cfg, segments, reply);
             const sent = parts.join("\n\n");
             markSent();
-            memory.append(key, "assistant", sent);
+            await memory.append(key, "assistant", sent);
             runtime.replied({
                 target,
                 reply: sent,
@@ -334,24 +334,28 @@ export function createEngine() {
     // 串行处理，避免同一时刻多条消息抢 UI 焦点。
     // P1：入站先落库去重（同 msgId 只处理一次），处理完标记 done/failed。
     // P2：媒体（图片/文件）描述完成后，也用这个入口把"合成文本事件"重新塞回主链。
-    const handleImpl = (evt) => {
+    const handleImpl = async (evt) => {
             const cfg = store.get();
             const expiresAt = Date.now() + Number(cfg.reply?.staleAfterMs ?? 300000);
             const key = String(evt?.msgId || `${evt?.kind}:${evt?.peerUin || evt?.groupId || ""}:${evt?.time || ""}`);
-            const ins = db.enqueueInbox(evt, key, expiresAt);
-            if (!ins.inserted) {
+            const ins = await db.enqueueInbox(evt, key, expiresAt);
+            if (!ins.inserted && !ins.error) {
                 runtime.skip("db-dupe");
                 return Promise.resolve();
             }
+            // MySQL 不可用：降级为"不落库但仍处理"——去重/重试/审计暂时缺失，聊天不能停
+            if (ins.error) runtime.alert("db-down", "error", "MySQL 不可用：消息未落库（已降级直接处理，恢复后自动继续落库）");
+            else if (runtime.hasAlert("db-down")) runtime.clearAlert("db-down");
+            const inboxId = ins.id || 0;
             const job = chain
                 .then(async () => {
-                    currentInboxId = ins.id;
+                    currentInboxId = inboxId;
                     try {
                         await process(evt);
-                        if (retrySignal) db.rescheduleOrExpire(ins.id, retrySignal.error);
-                        else db.markInbox(ins.id, "done");
+                        if (retrySignal) await db.rescheduleOrExpire(inboxId, retrySignal.error);
+                        else if (inboxId) await db.markInbox(inboxId, "done");
                     } catch (e) {
-                        db.markInbox(ins.id, "failed", String((e as any)?.message || e));
+                        if (inboxId) await db.markInbox(inboxId, "failed", String((e as any)?.message || e));
                         throw e;
                     } finally {
                         currentInboxId = 0;
@@ -372,23 +376,23 @@ export function createEngine() {
         // 过期的标 expired（不回旧答案）；已经成功发过的标 done（不重复回）；其余重跑一次。
         replayStale(olderThanMs = 60000) {
             const job = chain.then(async () => {
-                db.expireInbox(Date.now());
-                for (const r of db.staleInbox(olderThanMs, 20)) {
+                await db.expireInbox(Date.now());
+                for (const r of await db.staleInbox(olderThanMs, 20)) {
                     if (r.expiresAt && r.expiresAt < Date.now()) {
-                        db.markInbox(r.id, "expired");
+                        await db.markInbox(r.id, "expired");
                         continue;
                     }
-                    if (db.hasSentReply(r.id)) {
-                        db.markInbox(r.id, "done");
+                    if (await db.hasSentReply(r.id)) {
+                        await db.markInbox(r.id, "done");
                         continue;
                     }
                     currentInboxId = r.id;
                     try {
                         await process(r.evt, true);
-                        if (retrySignal) db.rescheduleOrExpire(r.id, retrySignal.error);
-                        else db.markInbox(r.id, "done");
+                        if (retrySignal) await db.rescheduleOrExpire(r.id, retrySignal.error);
+                        else await db.markInbox(r.id, "done");
                     } catch (e) {
-                        db.markInbox(r.id, "failed", String((e as any)?.message || e));
+                        await db.markInbox(r.id, "failed", String((e as any)?.message || e));
                     } finally {
                         currentInboxId = 0;
                     }
@@ -401,8 +405,8 @@ export function createEngine() {
         // P1.5：定时泵——处理到点可重试的入站（退避后重跑；过期/超次数在 db 里终态化）
         pumpRetries() {
             const job = chain.then(async () => {
-                db.expireInbox(Date.now());
-                for (const r of db.dueRetries(Date.now(), 10)) {
+                await db.expireInbox(Date.now());
+                for (const r of await db.dueRetries(Date.now(), 10)) {
                     currentInboxId = r.id;
                     retrySignal = null;
                     try {
@@ -412,8 +416,8 @@ export function createEngine() {
                     } finally {
                         currentInboxId = 0;
                     }
-                    if (retrySignal) db.rescheduleOrExpire(r.id, retrySignal.error);
-                    else db.markInbox(r.id, "done");
+                    if (retrySignal) await db.rescheduleOrExpire(r.id, retrySignal.error);
+                    else await db.markInbox(r.id, "done");
                 }
             });
             chain = job;
@@ -423,21 +427,21 @@ export function createEngine() {
         // P2：定时泵发送失败的回复（send-ui 的失败=确认没发出，可安全重发；sent/uncertain 不重发）
         pumpOutbox() {
             const job = chain.then(async () => {
-                for (const r of db.dueOutbox(Date.now(), 10)) {
+                for (const r of await db.dueOutbox(Date.now(), 10)) {
                     if (!r.target || !r.text) {
-                        db.markOutboxFailed(r.id, "empty");
+                        await db.markOutboxFailed(r.id, "empty");
                         continue;
                     }
-                    db.markOutboxSending(r.id);
+                    await db.markOutboxSending(r.id);
                     try {
                         await send(r.target, r.text, { openUrl: r.openUrl });
-                        db.markOutboxSent(r.id);
+                        await db.markOutboxSent(r.id);
                         try {
                             if (r.sessionKey) {
-                                const h = memory.load(r.sessionKey);
+                                const h = await memory.load(r.sessionKey);
                                 const last = h[h.length - 1];
                                 if (!(last && last.role === "assistant" && last.content === r.text)) {
-                                    memory.append(r.sessionKey, "assistant", r.text);
+                                    await memory.append(r.sessionKey, "assistant", r.text);
                                 }
                             }
                         } catch {
@@ -445,7 +449,7 @@ export function createEngine() {
                         }
                         record({ dir: "out", target: r.target, reply: r.text, via: "outbox-resend" });
                     } catch (e) {
-                        db.rescheduleOrExpireOutbox(r.id, String((e as any)?.message || e));
+                        await db.rescheduleOrExpireOutbox(r.id, String((e as any)?.message || e));
                     }
                 }
             });

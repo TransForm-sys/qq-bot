@@ -3107,3 +3107,47 @@ bot 内首次巡检 (session1)  -> guard={"ok":true,"checks":{"qq":8,"botPidAliv
 - **边界**：日报是滚动文件（当天多次覆盖，午夜前后最后一次近似完整）；备份固定保留 7 份。
 
 > 一句话：**运维补齐最后两块——每日备份（留 7 份）+ 每日运行报告；配合已有的自启/心跳/告警/WebUI 监控，四阶段规划全部落地。**
+
+---
+
+## 43. 2026-12-02 数据库迁移：node:sqlite → MySQL 8.4
+
+### 43.1 决策与代价
+
+用户要求把业务库换成 MySQL（朋友建议"更稳定"）。已如实说明：单机、单进程、小数据量场景下 SQLite 反而更稳（无服务可挂、零依赖零配置、WAL 抗崩溃），换 MySQL 会**多一个服务、多一个依赖、多一类故障点**；按用户决定执行完整迁移。
+
+- 新增依赖：`mysql2`（npm install 一次）；
+- 新增服务：MySQL 8.x（Windows 服务 `MySQLBot`，开机自启）；
+- 所有 DB 调用从同步改异步（原 `node:sqlite` 的 `DatabaseSync` 是同步 API）；
+- `config.json` 新增 `db` 段（密码只存本机，`config.json` 已被 .gitignore 排除）。
+
+### 43.2 改动清单
+
+- **`src/db.ts` 重写**：`mysql2/promise` 连接池（connectionLimit=4、keepAlive、`allowPublicKeyRetrieval`）；六张表 schema（inbox/outbox/meta/memory/kv/image_seen，utf8mb4，时间戳 BIGINT 毫秒，字符串主键 191 兼容索引长度）；懒初始化 `ready()`（失败自动重试）；启动自愈（processing→new、sending→uncertain）；导出 API 名称不变、全部 async。
+- **首次启动自动导入旧库**：把 `data/bot.db` 连同 `-wal/-shm` 拷贝为 `data/legacy-sqlite-import.db` 再打开（避免只读+WAL 锁问题），按表 `INSERT IGNORE/ON DUPLICATE KEY UPDATE` 导入，`meta.imported:sqlite-bot-db=1` 防重复；旧的 JSON 迁移逻辑（sessions/plugins/cursor/image-seen）保留。
+- **调用点 async 化**：engine（26 处，含 deliver/handle/replayStale/pumpRetries/pumpOutbox）、memory（load/append/trimAll）、plugins 插件 KV、recv-notify 游标、recv-image seen、guard stats、ops 备份/日报。
+- **插件 KV 兼容同步写法**：加载插件时先把该 scope 全部读入内存缓存（`kv.get/set/del/all` 对插件仍是同步 API），写操作进缓存后串行异步落库；重载/删除插件前 `flush` 未完成写入（`plugins/long-memory.mjs` 一行未改）。
+- **降级不丢消息**：`enqueueInbox` 捕获异常返回 `error:true`（区分"库不可用"与"重复消息"）；engine 遇到 error 仍继续处理并告警 `db-down`——否则 MySQL 一挂，所有消息都会被当成重复静默丢掉。`guard` 每 60s 的 `stats()` 失败同样告警，恢复后自动清除。
+- **备份格式变更**：MySQL 没有 `VACUUM INTO`，改为六表**逻辑导出 JSON**（`data/backups/bot-YYYY-MM-DD.json`，保留 7 份）；日报字段不变。
+- **配置**：`DEFAULT_CONFIG.db = { host: 127.0.0.1, port: 3306, user: qqbot, password: "", database: qqbot }`；支持 `QQBOT_DB_*` 环境变量覆盖（本机/隔离测试用）。
+- **工具**：新增 `tools/mysql-setup.ps1`（ASCII）：解压 zip → `--initialize-insecure` → 注册 `MySQLBot` 服务并启动 → 建 `qqbot` 库/用户（`bind-address=127.0.0.1`，utf8mb4）。VC++ 运行库缺失时自动装。
+
+### 43.3 部署实况（VM，Windows 11）
+
+- MySQL **8.4.5** zip 解压到 `C:\mysql`；服务 `MySQLBot` 自动启动；库 `qqbot`（utf8mb4_0900_ai_ci）；用户 `qqbot@localhost` / `qqbot@127.0.0.1`；密码只写入 VM 的 `config.json`（gitignored）与本地 `data/experiments/mysql-vm-credentials.txt`（`data/` 已被 .gitignore 排除），**仓库中不含任何真实密码**。
+- 旧库导入结果：inbox 16 / outbox 13 / memory 55 / kv 2 / image_seen 2 / meta 6，`imported:sqlite-bot-db=1`，状态均为 done/sent（与迁移前一致）。
+
+### 43.4 踩到的坑
+
+1. **caching_sha2_password 首次认证**：MySQL 8 默认 `caching_sha2_password`；mysql2 v3.26 在非 TLS 连接上默认**拒绝**向服务端索取 RSA 公钥（`PUBLIC_KEY_RETRIEVAL_NOT_ALLOWED`）。服务端有认证缓存时能连，**MySQL 服务一重启缓存清空，bot 就会 Access denied**。修复：连接池加 `allowPublicKeyRetrieval: true`（只连 127.0.0.1，接受该风险）。
+2. **多进程自愈互相干扰**：任何 `import db.ts` 的进程都会跑 init 自愈（processing→new、sending→uncertain）。用生产库直接做冒烟测试时，测试进程把 bot 正在发送的行改成 uncertain，表现为 `dueOutbox` 偶发空——不是 DB bug。后续集成测试必须用独立库（`qqbot_smoke`）。
+3. **测试脚本自身 bug**：`addOutboxFull` 返回的是数字 id，脚本却写 `ob2.id`（undefined），导致断言误报——修脚本，不改代码。
+
+### 43.5 验证
+
+- **隔离库全接口冒烟（qqbot_smoke，真实 MySQL 8.4）**：inbox 去重 / 退避重试 / 过期，outbox 发送 / 失败改期 / 终态，memory 增删查，kv 读写删，image_seen 去重，meta 游标，stats —— **ALL PASS**。
+- **VM 实跑**：重启后 20s 生成日报（数据来自 MySQL），45s 完成备份 `bot-2026-12-02.json`（36,226 B，action=backup）；`guard.ok=true`、`botPidAlive=true`、`botPidIsQQ=true`、`window=minimized`；`lastError=null`、`alerts=[]`。
+- **韧性（Stop-Service MySQLBot 70s）**：guard 下一轮出现 `db-down` 告警（消息处理降级为不落库）；Start-Service 后下一轮告警自动清除；数据完好（inbox 16 / outbox 13 / memory 55 / kv 2 / image_seen 2）。
+- **待办**：真实 QQ 消息回归（收一条 → inbox/outbox 增长 → 正常回复）由用户配合完成，结果回填本节。
+
+> 一句话：**业务库从 node:sqlite 整体迁到 MySQL 8.4——旧数据自动导入、调用全异步、备份改逻辑导出、故障可降级可告警；代价是多一个服务和 mysql2 依赖。**

@@ -14,5 +14,8 @@
         "hub": "node src/hub.ts",
         "doctor": "powershell -NoProfile -ExecutionPolicy Bypass -File tools/doctor.ps1",
         "test:plain": "node tools/test-plain.mjs"
+    },
+    "dependencies": {
+        "mysql2": "^3.26.0"
     }
 }

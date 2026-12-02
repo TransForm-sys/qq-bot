@@ -54,7 +54,7 @@ export function startImageWatcher(cfgLive, onEvent) {
                 if (row.mtime < startedAt - BOOT_GRACE_MS) continue;
                 if (row.size < MIN_BYTES) continue;
                 if (now - row.mtime < GRACE_MS) continue; // 让通知通道先认领（它带配文、更准）
-                if (isSeen(row.base)) continue;
+                if (await isSeen(row.base)) continue;
 
                 // 优先用"最近的会话"；实在没有（比如对方只发图不说话、或者刚重启过很久）
                 // 就退回到最后一条已知入站消息 —— 宁可推测归属，也别把图默默丢掉，
@@ -62,12 +62,12 @@ export function startImageWatcher(cfgLive, onEvent) {
                 const ref = lastInbound(Number(cfg.imageWatchWindowMs ?? 600000)) || lastInbound(Infinity);
                 if (!ref) {
                     if (now - row.mtime < ORPHAN_MS) continue; // 等对方把话说完
-                    markSeen(row.base);
+                    await markSeen(row.base);
                     console.log(`[img-watch] ${row.name} 没有可归属的会话，已丢弃`);
                     continue;
                 }
 
-                markSeen(row.base);
+                await markSeen(row.base);
                 console.log(
                     `[img-watch] 新图片 ${row.name}（${Math.round(row.size / 1024)}KB）-> ${
                         ref.kind === "group" ? ref.groupName : ref.peerName

@@ -1,5 +1,6 @@
-// 第四阶段运维：每日 bot.db 备份（VACUUM INTO，留最近 7 份）+ 每日运行报告（data/reports/YYYY-MM-DD.md）。
+// 第四阶段运维：每日业务库备份（MySQL 逻辑导出，留最近 7 份）+ 每日运行报告（data/reports/YYYY-MM-DD.md）。
 // 开机自启 / 心跳 / 异常日志 / WebUI 监控已由 install-autostart / heartbeat / runtime / webui 覆盖，这里只补这两项。
+// 2026-12：数据库换 MySQL 后，备份从 VACUUM INTO 改为把六张表导出成 JSON；文件名 bot-YYYY-MM-DD.json。
 import fs from "node:fs";
 import path from "node:path";
 import { ROOT } from "./config.ts";
@@ -21,19 +22,19 @@ function midnightTs() {
     return d.getTime();
 }
 
-export function runBackup() {
+export async function runBackup() {
     try {
         fs.mkdirSync(BACKUP_DIR, { recursive: true });
-        const name = `bot-${todayStr()}.db`;
+        const name = `bot-${todayStr()}.json`;
         const file = path.join(BACKUP_DIR, name);
         try {
             if (fs.existsSync(file)) fs.unlinkSync(file);
         } catch {
             /* ignore */
         }
-        if (!backupTo(file)) throw new Error("VACUUM INTO failed");
+        if (!(await backupTo(file))) throw new Error("MySQL 逻辑备份失败");
         try {
-            const files = fs.readdirSync(BACKUP_DIR).filter((f) => /^bot-\d{4}-\d{2}-\d{2}\.db$/.test(f)).sort();
+            const files = fs.readdirSync(BACKUP_DIR).filter((f) => /^bot-\d{4}-\d{2}-\d{2}\.json$/.test(f)).sort();
             while (files.length > KEEP_BACKUPS) {
                 const old = files.shift();
                 if (old) fs.unlinkSync(path.join(BACKUP_DIR, old));
@@ -51,10 +52,10 @@ export function runBackup() {
     }
 }
 
-export function runReport() {
+export async function runReport() {
     try {
         const date = todayStr();
-        const s = dailyStats(midnightTs());
+        const s = await dailyStats(midnightTs());
         const mins = Math.round((Date.now() - runtime.startedAt) / 60000);
         const lines = [];
         lines.push(`# 运行日报 ${date}`);
@@ -85,13 +86,13 @@ export function runReport() {
 }
 
 export function startOps() {
-    setTimeout(() => runReport(), 20000).unref?.();
-    setTimeout(() => runBackup(), 45000).unref?.();
+    setTimeout(() => void runReport(), 20000).unref?.();
+    setTimeout(() => void runBackup(), 45000).unref?.();
     // 每小时检查是否跨天 -> 生成新一天的日报
     setInterval(() => {
-        if (todayStr() !== lastReportDate) runReport();
+        if (todayStr() !== lastReportDate) void runReport();
     }, 3600000).unref?.();
     // 每 24h 备份一次
-    setInterval(() => runBackup(), 24 * 3600 * 1000).unref?.();
-    console.log("[ops] 已启动：每日备份（留 7 份）+ 每日运行报告");
+    setInterval(() => void runBackup(), 24 * 3600 * 1000).unref?.();
+    console.log("[ops] 已启动：每日备份（MySQL 逻辑导出，留 7 份）+ 每日运行报告");
 }

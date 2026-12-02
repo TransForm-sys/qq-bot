@@ -58,7 +58,11 @@ export const DEFAULT_CONFIG = {
         maxRounds: 2, // 最多几轮工具往返
         maxCalls: 3 // 一条消息最多查几次
     },
-    webui: { port: 8787, host: "127.0.0.1", token: "" }
+    webui: { port: 8787, host: "127.0.0.1", token: "" },
+    // MySQL 业务库（inbox/outbox/meta/memory/kv/image_seen）。
+    // 默认连本机 qqbot 库；密码写在 config.json（该文件已被 .gitignore 排除）。
+    // 修改后需重启进程生效。
+    db: { host: "127.0.0.1", port: 3306, user: "qqbot", password: "", database: "qqbot" }
 };
 
 const isObj = (v) => v && typeof v === "object" && !Array.isArray(v);

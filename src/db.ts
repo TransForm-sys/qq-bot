@@ -1,4 +1,4 @@
-// P1 · 持久化数据库（零依赖：Node 内置 node:sqlite）
+// P1 · 持久化数据库（MySQL 8.x，驱动 mysql2）
 //
 // 目的：把「收到的消息」先落库，做到
 //   1) 去重：同一条消息（同一 msgId）即使两个通道/重启后重复进来，也只处理一次；
@@ -7,113 +7,292 @@
 //
 // 说明：本阶段只做"落库 + 去重 + 崩溃恢复 + 审计"，是否重跑/过期由 engine 的
 // replayStale 依据 expires_at 决定；发送仍是原有链路（失败已有 UI 内重试）。
+//
+// 2026-12：存储后端从 node:sqlite 换成 MySQL（用户要求）。要点：
+//   * 表结构、字段名与旧库一一对应，SQL 语义保持一致（退避/过期/去重规则不变）；
+//   * 所有导出函数改为 async —— 调用方必须 await（原同步调用已全部改造）；
+//   * 首次启动自动把旧 data/bot.db（连同 -wal/-shm 拷贝一份）导入 MySQL，meta 标记防重复；
+//   * node:sqlite 只保留给"读旧库 / QQ 自身库"（recv-db、recv-notify），不再做业务存储；
+//   * 连接参数来自 config.json 的 db 段；改完需重启进程生效。
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { ROOT } from "./config.ts";
+import { createPool } from "mysql2/promise";
+import { ROOT, store } from "./config.ts";
+import { runtime } from "./runtime.ts";
 
 const DATA = path.join(ROOT, "data");
 fs.mkdirSync(DATA, { recursive: true });
-const FILE = path.join(DATA, "bot.db");
 
-const db = new DatabaseSync(FILE);
-db.exec("PRAGMA journal_mode=WAL;");
-db.exec("PRAGMA busy_timeout=4000;");
-db.exec("PRAGMA synchronous=NORMAL;");
-db.exec(`
-CREATE TABLE IF NOT EXISTS inbox (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  msg_key TEXT UNIQUE,
-  evt TEXT NOT NULL,
-  status TEXT NOT NULL DEFAULT 'new',   -- new|processing|done|skipped|failed|expired
-  attempts INTEGER NOT NULL DEFAULT 0,
-  expires_at INTEGER NOT NULL DEFAULT 0,
-  last_error TEXT,
-  created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_inbox_status ON inbox(status, id);
-CREATE TABLE IF NOT EXISTS outbox (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  inbox_id INTEGER,
-  target TEXT,
-  text TEXT,
-  status TEXT NOT NULL DEFAULT 'sending', -- sending|sent|failed
-  error TEXT,
-  created_at INTEGER NOT NULL,
-  sent_at INTEGER
-);
-CREATE INDEX IF NOT EXISTS idx_outbox_inbox ON outbox(inbox_id, status);
-CREATE TABLE IF NOT EXISTS meta (
-  k TEXT PRIMARY KEY,
-  v TEXT
-);
-CREATE TABLE IF NOT EXISTS memory (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  session_key TEXT NOT NULL,
-  role TEXT NOT NULL,
-  content TEXT NOT NULL,
-  ts INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_memory_key ON memory(session_key, id);
-CREATE TABLE IF NOT EXISTS kv (
-  scope TEXT NOT NULL,
-  k TEXT NOT NULL,
-  v TEXT,
-  ts INTEGER NOT NULL,
-  PRIMARY KEY(scope, k)
-);
-CREATE TABLE IF NOT EXISTS image_seen (
-  base TEXT PRIMARY KEY,
-  ts INTEGER NOT NULL
-);
-`);
-
-// 迁移：老库没有 next_attempt_at（P1.5 退避重试用）
-try {
-    db.exec("ALTER TABLE inbox ADD COLUMN next_attempt_at INTEGER NOT NULL DEFAULT 0");
-} catch {
-    /* 列已存在 */
+function dbCfg() {
+    const c = store.get()?.db || {};
+    // 允许环境变量覆盖（本机集成测试 / 临时连测试实例用；日常走 config.json）
+    return {
+        host: String(process.env.QQBOT_DB_HOST || c.host || "127.0.0.1"),
+        port: Number(process.env.QQBOT_DB_PORT || c.port || 3306),
+        user: String(process.env.QQBOT_DB_USER || c.user || "qqbot"),
+        password: String(process.env.QQBOT_DB_PASSWORD || c.password || ""),
+        database: String(process.env.QQBOT_DB_NAME || c.database || "qqbot")
+    };
 }
-// 迁移：outbox 的 P2 列（重发用）
-for (const ddl of [
-    "ALTER TABLE outbox ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0",
-    "ALTER TABLE outbox ADD COLUMN next_attempt_at INTEGER NOT NULL DEFAULT 0",
-    "ALTER TABLE outbox ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0",
-    "ALTER TABLE outbox ADD COLUMN open_url TEXT",
-    "ALTER TABLE outbox ADD COLUMN session_key TEXT"
-]) {
-    try {
-        db.exec(ddl);
-    } catch {
-        /* 已存在 */
+const CONN = dbCfg();
+export const dbFile = `mysql://${CONN.user}@${CONN.host}:${CONN.port}/${CONN.database}`;
+
+// 单进程、低并发：小连接池足够；超时/断线由 mysql2 的 keepAlive + 重连兜底。
+// supportBigNumbers: 时间戳用 BIGINT 存毫秒，取回来保持 number。
+// allowPublicKeyRetrieval: MySQL 8 默认 caching_sha2_password，首次（服务重启后）认证
+// 需要从服务端取 RSA 公钥；只连 127.0.0.1，接受该风险，否则服务重启后会 "Access denied"。
+const pool = createPool({
+    ...CONN,
+    charset: "utf8mb4",
+    connectionLimit: 4,
+    waitForConnections: true,
+    supportBigNumbers: true,
+    bigNumberStrings: false,
+    enableKeepAlive: true,
+    keepAliveInitialDelay: 10000,
+    allowPublicKeyRetrieval: true
+});
+
+const TABLES = ["inbox", "outbox", "meta", "memory", "kv", "image_seen"];
+
+// —— 建表（utf8mb4；字符串主键留 191 兼容索引长度）——
+const DDL = [
+    `CREATE TABLE IF NOT EXISTS inbox (
+      id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+      msg_key VARCHAR(191) NOT NULL UNIQUE,
+      evt LONGTEXT NOT NULL,
+      status VARCHAR(16) NOT NULL DEFAULT 'new',
+      attempts INT NOT NULL DEFAULT 0,
+      expires_at BIGINT NOT NULL DEFAULT 0,
+      last_error TEXT NULL,
+      next_attempt_at BIGINT NOT NULL DEFAULT 0,
+      created_at BIGINT NOT NULL,
+      updated_at BIGINT NOT NULL,
+      INDEX idx_inbox_status (status, id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+    `CREATE TABLE IF NOT EXISTS outbox (
+      id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+      inbox_id BIGINT NULL,
+      target VARCHAR(255) NULL,
+      text MEDIUMTEXT NULL,
+      status VARCHAR(16) NOT NULL DEFAULT 'pending',
+      error TEXT NULL,
+      attempts INT NOT NULL DEFAULT 0,
+      next_attempt_at BIGINT NOT NULL DEFAULT 0,
+      expires_at BIGINT NOT NULL DEFAULT 0,
+      open_url TEXT NULL,
+      session_key VARCHAR(255) NULL,
+      created_at BIGINT NOT NULL,
+      sent_at BIGINT NULL,
+      INDEX idx_outbox_inbox (inbox_id, status)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+    `CREATE TABLE IF NOT EXISTS meta (
+      k VARCHAR(191) NOT NULL PRIMARY KEY,
+      v LONGTEXT NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+    `CREATE TABLE IF NOT EXISTS memory (
+      id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+      session_key VARCHAR(255) NOT NULL,
+      role VARCHAR(16) NOT NULL,
+      content MEDIUMTEXT NOT NULL,
+      ts BIGINT NOT NULL,
+      INDEX idx_memory_key (session_key, id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+    `CREATE TABLE IF NOT EXISTS kv (
+      scope VARCHAR(191) NOT NULL,
+      k VARCHAR(191) NOT NULL,
+      v LONGTEXT NULL,
+      ts BIGINT NOT NULL,
+      PRIMARY KEY (scope, k)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+    `CREATE TABLE IF NOT EXISTS image_seen (
+      base VARCHAR(64) NOT NULL PRIMARY KEY,
+      ts BIGINT NOT NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`
+];
+
+// 初始化只跑一次；失败则下次调用重试（MySQL 晚于进程启动也没关系）
+let readyPromise: Promise<void> | null = null;
+function ready() {
+    if (!readyPromise) {
+        readyPromise = init().catch((e) => {
+            readyPromise = null;
+            throw e;
+        });
     }
+    return readyPromise;
 }
 
-// 启动自愈：上次处理到一半（processing）的重新排队；发送中（sending）标记 uncertain，
-// 不去盲目重发（可能已发出，避免重复；宁可极少数丢一条，也不重复刷屏）。
-db.prepare("UPDATE inbox SET status='new', updated_at=? WHERE status='processing'").run(Date.now());
-db.prepare("UPDATE outbox SET status='uncertain', error='crashed-in-send' WHERE status='sending'").run();
+async function init() {
+    await pool.query("SELECT 1");
+    for (const ddl of DDL) await pool.query(ddl);
 
-export function getMeta(k: string): string | null {
+    // 启动自愈：上次处理到一半（processing）的重新排队；发送中（sending）标记 uncertain，
+    // 不去盲目重发（可能已发出，避免重复；宁可极少数丢一条，也不重复刷屏）。
+    await pool.execute("UPDATE inbox SET status='new', updated_at=? WHERE status='processing'", [Date.now()]);
+    await pool.execute("UPDATE outbox SET status='uncertain', error='crashed-in-send' WHERE status='sending'");
+
+    await importLegacySqlite();
+    await migrateJson();
+    console.log(`[db] MySQL 就绪：${dbFile}`);
+}
+
+// 初始化期间不能用导出的 getMeta/setMeta（会 await ready 造成自等待），这里走裸连接
+async function rawGetMeta(k: string): Promise<string | null> {
+    const [rows] = await pool.execute("SELECT v FROM meta WHERE k=?", [k]);
+    const r = (rows as any[])[0];
+    return r ? String(r.v) : null;
+}
+async function rawSetMeta(k: string, v: string) {
+    await pool.execute("INSERT INTO meta(k,v) VALUES(?,?) ON DUPLICATE KEY UPDATE v=VALUES(v)", [k, String(v)]);
+}
+
+export async function getMeta(k: string): Promise<string | null> {
     try {
-        const r = db.prepare("SELECT v FROM meta WHERE k=?").get(k) as any;
-        return r ? String(r.v) : null;
+        await ready();
+        return await rawGetMeta(k);
     } catch {
         return null;
     }
 }
-export function setMeta(k: string, v: string) {
+export async function setMeta(k: string, v: string) {
     try {
-        db.prepare("INSERT OR REPLACE INTO meta(k,v) VALUES(?,?)").run(k, String(v));
+        await ready();
+        await rawSetMeta(k, v);
     } catch {
         /* ignore */
     }
 }
 
+// 一次性把旧的 SQLite 业务库导入 MySQL（用 meta 标记防重复；旧文件只拷贝不修改）
+async function importLegacySqlite() {
+    if ((await rawGetMeta("imported:sqlite-bot-db")) === "1") return;
+    const src = path.join(DATA, "bot.db");
+    if (!fs.existsSync(src)) return; // 全新安装没有旧库：什么都不做（也不打标记）
+
+    // WAL 模式下最新数据可能在 -wal 里：三个文件一起拷，再打开副本，避免只读打开触发锁问题
+    const copy = path.join(DATA, "legacy-sqlite-import.db");
+    try {
+        for (const suffix of ["", "-wal", "-shm"]) {
+            const s = src + suffix;
+            if (fs.existsSync(s)) fs.copyFileSync(s, copy + suffix);
+        }
+    } catch (e) {
+        console.error("[db] 拷贝旧 SQLite 失败（下次启动重试）:", String(e).slice(0, 160));
+        return;
+    }
+    let ldb: any;
+    try {
+        ldb = new DatabaseSync(copy);
+    } catch (e) {
+        console.error("[db] 打开旧 SQLite 失败（下次启动重试）:", String(e).slice(0, 160));
+        return;
+    }
+    const pick = (t: string) => {
+        try {
+            return ldb.prepare(`SELECT * FROM ${t}`).all();
+        } catch {
+            return [];
+        }
+    };
+    const inbox = pick("inbox");
+    const outbox = pick("outbox");
+    const meta = pick("meta");
+    const memory = pick("memory");
+    const kv = pick("kv");
+    const seen = pick("image_seen");
+    try {
+        ldb.close();
+    } catch {
+        /* ignore */
+    }
+
+    const conn = await pool.getConnection();
+    try {
+        await conn.beginTransaction();
+        for (const r of meta) {
+            await conn.execute("INSERT INTO meta(k,v) VALUES(?,?) ON DUPLICATE KEY UPDATE v=VALUES(v)", [r.k, r.v == null ? null : String(r.v)]);
+        }
+        for (const r of inbox) {
+            await conn.execute(
+                `INSERT IGNORE INTO inbox(id,msg_key,evt,status,attempts,expires_at,last_error,next_attempt_at,created_at,updated_at)
+                 VALUES(?,?,?,?,?,?,?,?,?,?)`,
+                [
+                    r.id,
+                    r.msg_key,
+                    r.evt,
+                    r.status || "new",
+                    Number(r.attempts || 0),
+                    Number(r.expires_at || 0),
+                    r.last_error == null ? null : String(r.last_error),
+                    Number(r.next_attempt_at || 0),
+                    Number(r.created_at || Date.now()),
+                    Number(r.updated_at || Date.now())
+                ]
+            );
+        }
+        for (const r of outbox) {
+            await conn.execute(
+                `INSERT IGNORE INTO outbox(id,inbox_id,target,text,status,error,attempts,next_attempt_at,expires_at,open_url,session_key,created_at,sent_at)
+                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+                [
+                    r.id,
+                    r.inbox_id ?? null,
+                    r.target == null ? null : String(r.target),
+                    r.text == null ? null : String(r.text),
+                    r.status || "pending",
+                    r.error == null ? null : String(r.error),
+                    Number(r.attempts || 0),
+                    Number(r.next_attempt_at || 0),
+                    Number(r.expires_at || 0),
+                    r.open_url == null ? null : String(r.open_url),
+                    r.session_key == null ? null : String(r.session_key),
+                    Number(r.created_at || Date.now()),
+                    r.sent_at == null ? null : Number(r.sent_at)
+                ]
+            );
+        }
+        for (const r of memory) {
+            await conn.execute("INSERT IGNORE INTO memory(id,session_key,role,content,ts) VALUES(?,?,?,?,?)", [
+                r.id,
+                r.session_key,
+                r.role,
+                r.content == null ? "" : String(r.content),
+                Number(r.ts || Date.now())
+            ]);
+        }
+        for (const r of kv) {
+            await conn.execute("INSERT INTO kv(scope,k,v,ts) VALUES(?,?,?,?) ON DUPLICATE KEY UPDATE v=VALUES(v)", [
+                r.scope,
+                r.k,
+                r.v == null ? null : String(r.v),
+                Number(r.ts || Date.now())
+            ]);
+        }
+        for (const r of seen) {
+            await conn.execute("INSERT INTO image_seen(base,ts) VALUES(?,?) ON DUPLICATE KEY UPDATE ts=VALUES(ts)", [r.base, Number(r.ts || 0)]);
+        }
+        await conn.execute("INSERT INTO meta(k,v) VALUES('imported:sqlite-bot-db','1') ON DUPLICATE KEY UPDATE v='1'");
+        await conn.commit();
+        console.log(
+            `[db] 已从旧 SQLite 导入：inbox=${inbox.length} outbox=${outbox.length} memory=${memory.length} kv=${kv.length} image_seen=${seen.length}`
+        );
+    } catch (e) {
+        try {
+            await conn.rollback();
+        } catch {
+            /* ignore */
+        }
+        console.error("[db] 旧 SQLite 导入失败（下次启动重试）:", String(e).slice(0, 200));
+    } finally {
+        conn.release();
+    }
+}
+
 // 一次性把旧的 JSON 存储导入库（用 meta 标记防重复；旧文件保留不删）
-function migrateJson() {
-    if (getMeta("migrated:memory") !== "1") {
+async function migrateJson() {
+    if ((await rawGetMeta("migrated:memory")) !== "1") {
         try {
             const dir = path.join(DATA, "sessions");
             if (fs.existsSync(dir)) {
@@ -123,7 +302,13 @@ function migrateJson() {
                         const arr = JSON.parse(fs.readFileSync(path.join(dir, f), "utf8"));
                         if (Array.isArray(arr)) {
                             for (const m of arr) {
-                                if (m && m.role) db.prepare("INSERT INTO memory(session_key,role,content,ts) VALUES(?,?,?,?)").run(key, String(m.role), String(m.content ?? ""), Date.now());
+                                if (m && m.role)
+                                    await pool.execute("INSERT INTO memory(session_key,role,content,ts) VALUES(?,?,?,?)", [
+                                        key,
+                                        String(m.role),
+                                        String(m.content ?? ""),
+                                        Date.now()
+                                    ]);
                             }
                         }
                     } catch {
@@ -134,9 +319,9 @@ function migrateJson() {
         } catch {
             /* ignore */
         }
-        setMeta("migrated:memory", "1");
+        await rawSetMeta("migrated:memory", "1");
     }
-    if (getMeta("migrated:kv") !== "1") {
+    if ((await rawGetMeta("migrated:kv")) !== "1") {
         try {
             const dir = path.join(DATA, "plugins");
             if (fs.existsSync(dir)) {
@@ -144,7 +329,14 @@ function migrateJson() {
                     const scope = f.replace(/\.json$/, "");
                     try {
                         const o = JSON.parse(fs.readFileSync(path.join(dir, f), "utf8"));
-                        if (o && typeof o === "object") for (const [k, v] of Object.entries(o)) db.prepare("INSERT OR REPLACE INTO kv(scope,k,v,ts) VALUES(?,?,?,?)").run(scope, k, JSON.stringify(v), Date.now());
+                        if (o && typeof o === "object")
+                            for (const [k, v] of Object.entries(o))
+                                await pool.execute("INSERT INTO kv(scope,k,v,ts) VALUES(?,?,?,?) ON DUPLICATE KEY UPDATE v=VALUES(v)", [
+                                    scope,
+                                    k,
+                                    JSON.stringify(v),
+                                    Date.now()
+                                ]);
                     } catch {
                         /* skip */
                     }
@@ -153,153 +345,167 @@ function migrateJson() {
         } catch {
             /* ignore */
         }
-        setMeta("migrated:kv", "1");
+        await rawSetMeta("migrated:kv", "1");
     }
-    if (getMeta("migrated:cursor") !== "1") {
+    if ((await rawGetMeta("migrated:cursor")) !== "1") {
         try {
             const f = path.join(DATA, "receive-cursor.json");
-            if (fs.existsSync(f) && getMeta("receive-cursor") == null) setMeta("receive-cursor", fs.readFileSync(f, "utf8"));
+            if (fs.existsSync(f) && (await rawGetMeta("receive-cursor")) == null)
+                await rawSetMeta("receive-cursor", fs.readFileSync(f, "utf8"));
         } catch {
             /* ignore */
         }
-        setMeta("migrated:cursor", "1");
+        await rawSetMeta("migrated:cursor", "1");
     }
-    if (getMeta("migrated:image-seen") !== "1") {
+    if ((await rawGetMeta("migrated:image-seen")) !== "1") {
         try {
             const f = path.join(DATA, "image-seen.json");
             if (fs.existsSync(f)) {
                 const o = JSON.parse(fs.readFileSync(f, "utf8"));
-                if (o && typeof o === "object") for (const [b, ts] of Object.entries(o)) db.prepare("INSERT OR REPLACE INTO image_seen(base,ts) VALUES(?,?)").run(b, Number(ts) || 0);
+                if (o && typeof o === "object")
+                    for (const [b, ts] of Object.entries(o))
+                        await pool.execute("INSERT INTO image_seen(base,ts) VALUES(?,?) ON DUPLICATE KEY UPDATE ts=VALUES(ts)", [
+                            b,
+                            Number(ts) || 0
+                        ]);
             }
         } catch {
             /* ignore */
         }
-        setMeta("migrated:image-seen", "1");
+        await rawSetMeta("migrated:image-seen", "1");
     }
 }
-migrateJson();
 
-export function enqueueInbox(evt: any, msgKey: string, expiresAt: number): { inserted: boolean; id: number } {
+export async function enqueueInbox(evt: any, msgKey: string, expiresAt: number): Promise<{ inserted: boolean; id: number; error?: boolean }> {
     const now = Date.now();
     try {
-        const info = db
-            .prepare(
-                "INSERT OR IGNORE INTO inbox(msg_key, evt, status, expires_at, created_at, updated_at) VALUES(?,?, 'new', ?, ?, ?)"
-            )
-            .run(msgKey, JSON.stringify(evt), expiresAt, now, now);
-        const changes = Number(info.changes || 0);
+        await ready();
+        // INSERT IGNORE + UNIQUE(msg_key)：重复消息 affectedRows=0，不覆盖原记录
+        const [info] = await pool.execute(
+            "INSERT IGNORE INTO inbox(msg_key, evt, status, expires_at, created_at, updated_at) VALUES(?,?, 'new', ?, ?, ?)",
+            [msgKey, JSON.stringify(evt), expiresAt, now, now]
+        );
+        const changes = Number((info as any).affectedRows || 0);
         let id = 0;
         if (changes > 0) {
-            id = Number((info as any).lastInsertRowid || 0);
+            id = Number((info as any).insertId || 0);
         } else {
-            const row = db.prepare("SELECT id FROM inbox WHERE msg_key=?").get(msgKey) as any;
-            id = Number(row?.id || 0);
+            const [rows] = await pool.execute("SELECT id FROM inbox WHERE msg_key=?", [msgKey]);
+            id = Number((rows as any[])[0]?.id || 0);
         }
         return { inserted: changes > 0, id };
     } catch (e) {
         console.error("[db] enqueueInbox failed:", String(e).slice(0, 160));
-        return { inserted: false, id: 0 };
+        // error:true 表示"库不可用"而不是"重复消息"——调用方应继续处理（降级为不落库），
+        // 否则 MySQL 一挂，所有消息都会被当成重复静默丢掉。
+        return { inserted: false, id: 0, error: true };
     }
 }
 
-export function markInbox(id: number, status: string, error = "") {
+export async function markInbox(id: number, status: string, error = "") {
     if (!id) return;
     try {
-        db.prepare("UPDATE inbox SET status=?, last_error=?, updated_at=? WHERE id=?").run(
+        await ready();
+        await pool.execute("UPDATE inbox SET status=?, last_error=?, updated_at=? WHERE id=?", [
             status,
             error ? String(error).slice(0, 300) : null,
             Date.now(),
             id
-        );
+        ]);
     } catch {
         /* 记录失败不影响主流程 */
     }
 }
 
 // —— outbox（P2：整条回复持久化 + 失败重发；sent 不再发，uncertain 不重发）——
-export function addOutboxFull(
+export async function addOutboxFull(
     inboxId: number | null,
     target: string,
     text: string,
     expiresAt: number,
     openUrl?: string,
     sessionKey?: string
-): number {
+): Promise<number> {
     try {
-        const info = db
-            .prepare(
-                "INSERT INTO outbox(inbox_id, target, text, status, open_url, session_key, expires_at, created_at) VALUES(?,?,?, 'pending', ?,?,?, ?)"
-            )
-            .run(inboxId, String(target || ""), String(text || ""), openUrl || null, sessionKey || null, expiresAt || 0, Date.now());
-        return Number((info as any).lastInsertRowid || 0);
+        await ready();
+        const [info] = await pool.execute(
+            "INSERT INTO outbox(inbox_id, target, text, status, open_url, session_key, expires_at, created_at) VALUES(?,?,?, 'pending', ?,?,?, ?)",
+            [inboxId, String(target || ""), String(text || ""), openUrl || null, sessionKey || null, expiresAt || 0, Date.now()]
+        );
+        return Number((info as any).insertId || 0);
     } catch {
         return 0;
     }
 }
 
-export function markOutboxSending(id: number) {
+export async function markOutboxSending(id: number) {
     if (!id) return;
     try {
-        db.prepare("UPDATE outbox SET status='sending' WHERE id=?").run(id);
+        await ready();
+        await pool.execute("UPDATE outbox SET status='sending' WHERE id=?", [id]);
     } catch {
         /* ignore */
     }
 }
 
-export function markOutboxSent(id: number) {
+export async function markOutboxSent(id: number) {
     if (!id) return;
     try {
-        db.prepare("UPDATE outbox SET status='sent', sent_at=?, error=NULL WHERE id=?").run(Date.now(), id);
+        await ready();
+        await pool.execute("UPDATE outbox SET status='sent', sent_at=?, error=NULL WHERE id=?", [Date.now(), id]);
     } catch {
         /* ignore */
     }
 }
 
-export function markOutboxFailed(id: number, error = "") {
+export async function markOutboxFailed(id: number, error = "") {
     if (!id) return;
     try {
-        db.prepare("UPDATE outbox SET status='failed', error=? WHERE id=?").run(error ? String(error).slice(0, 300) : null, id);
+        await ready();
+        await pool.execute("UPDATE outbox SET status='failed', error=? WHERE id=?", [error ? String(error).slice(0, 300) : null, id]);
     } catch {
         /* ignore */
     }
 }
 
 // 发送失败 -> 退避改期（超次数/过期 -> 终态）
-export function rescheduleOrExpireOutbox(id: number, err: string) {
+export async function rescheduleOrExpireOutbox(id: number, err: string) {
     try {
-        const row = db.prepare("SELECT attempts, expires_at FROM outbox WHERE id=?").get(id) as any;
+        await ready();
+        const [rows] = await pool.execute("SELECT attempts, expires_at FROM outbox WHERE id=?", [id]);
+        const row = (rows as any[])[0];
         if (!row) return;
         const now = Date.now();
         if (row.expires_at && now >= Number(row.expires_at)) {
-            db.prepare("UPDATE outbox SET status='expired', error=? WHERE id=?").run(err ? String(err).slice(0, 300) : null, id);
+            await pool.execute("UPDATE outbox SET status='expired', error=? WHERE id=?", [err ? String(err).slice(0, 300) : null, id]);
             return;
         }
         const attempts = Number(row.attempts || 0) + 1;
         if (attempts > MAX_ATTEMPTS) {
-            db.prepare("UPDATE outbox SET status='failed', error=? WHERE id=?").run(err ? String(err).slice(0, 300) : null, id);
+            await pool.execute("UPDATE outbox SET status='failed', error=? WHERE id=?", [err ? String(err).slice(0, 300) : null, id]);
             return;
         }
         const delay = BACKOFF_MS[Math.min(attempts - 1, BACKOFF_MS.length - 1)];
-        db.prepare("UPDATE outbox SET status='failed', attempts=?, next_attempt_at=?, error=? WHERE id=?").run(
+        await pool.execute("UPDATE outbox SET status='failed', attempts=?, next_attempt_at=?, error=? WHERE id=?", [
             attempts,
             now + delay,
             err ? String(err).slice(0, 300) : null,
             id
-        );
+        ]);
     } catch {
         /* ignore */
     }
 }
 
 // 到点可重发的 outbox（pending=发前崩，failed=确认没发出去；都不会重复）
-export function dueOutbox(now: number, limit = 10) {
+export async function dueOutbox(now: number, limit = 10) {
     try {
-        const rows = db
-            .prepare(
-                "SELECT id, inbox_id, target, text, open_url, session_key, expires_at FROM outbox WHERE status IN ('pending','failed') AND next_attempt_at<=? AND (expires_at=0 OR expires_at>?) ORDER BY id LIMIT ?"
-            )
-            .all(now, now, limit) as any[];
-        return rows.map((r) => ({
+        await ready();
+        const [rows] = await pool.execute(
+            "SELECT id, inbox_id, target, text, open_url, session_key, expires_at FROM outbox WHERE status IN ('pending','failed') AND next_attempt_at<=? AND (expires_at=0 OR expires_at>?) ORDER BY id LIMIT ?",
+            [now, now, limit]
+        );
+        return (rows as any[]).map((r) => ({
             id: Number(r.id),
             inboxId: r.inbox_id == null ? null : Number(r.inbox_id),
             target: String(r.target || ""),
@@ -308,36 +514,44 @@ export function dueOutbox(now: number, limit = 10) {
             sessionKey: String(r.session_key || ""),
             expiresAt: Number(r.expires_at || 0)
         }));
-    } catch {
+    } catch (e) {
+        console.error("[db] dueOutbox failed:", String(e).slice(0, 200));
         return [];
     }
 }
 
 // 该 inbox 是否已经有"成功发出"的 outbox（用于崩溃恢复时避免重复回复）
-export function hasSentReply(inboxId: number): boolean {
+export async function hasSentReply(inboxId: number): Promise<boolean> {
     try {
-        const row = db.prepare("SELECT 1 AS x FROM outbox WHERE inbox_id=? AND status='sent' LIMIT 1").get(inboxId) as any;
-        return Boolean(row);
+        await ready();
+        const [rows] = await pool.execute("SELECT 1 AS x FROM outbox WHERE inbox_id=? AND status='sent' LIMIT 1", [inboxId]);
+        return Boolean((rows as any[])[0]);
     } catch {
         return false;
     }
 }
 
 // 拉取崩溃遗留的、尚未处理的入站（更早 than olderThanMs），用于启动回放
-export function staleInbox(olderThanMs: number, limit = 20): Array<{ id: number; evt: any; expiresAt: number }> {
+export async function staleInbox(olderThanMs: number, limit = 20): Promise<Array<{ id: number; evt: any; expiresAt: number }>> {
     try {
-        const rows = db
-            .prepare("SELECT id, evt, expires_at FROM inbox WHERE status IN ('new','processing') AND created_at < ? ORDER BY id LIMIT ?")
-            .all(Date.now() - olderThanMs, limit) as any[];
-        return rows.map((r) => ({ id: Number(r.id), evt: JSON.parse(r.evt), expiresAt: Number(r.expires_at || 0) }));
+        await ready();
+        const [rows] = await pool.execute(
+            "SELECT id, evt, expires_at FROM inbox WHERE status IN ('new','processing') AND created_at < ? ORDER BY id LIMIT ?",
+            [Date.now() - olderThanMs, limit]
+        );
+        return (rows as any[]).map((r) => ({ id: Number(r.id), evt: JSON.parse(r.evt), expiresAt: Number(r.expires_at || 0) }));
     } catch {
         return [];
     }
 }
 
-export function expireInbox(now: number) {
+export async function expireInbox(now: number) {
     try {
-        db.prepare("UPDATE inbox SET status='expired', updated_at=? WHERE status IN ('new','processing','retry') AND expires_at>0 AND expires_at<?").run(now, now);
+        await ready();
+        await pool.execute("UPDATE inbox SET status='expired', updated_at=? WHERE status IN ('new','processing','retry') AND expires_at>0 AND expires_at<?", [
+            now,
+            now
+        ]);
     } catch {
         /* ignore */
     }
@@ -346,88 +560,106 @@ export function expireInbox(now: number) {
 // P1.5：可重试失败 -> 退避改期（attempts+1，走指数退避）；超过次数或已过期 -> 终态。
 const MAX_ATTEMPTS = 5;
 const BACKOFF_MS = [15000, 30000, 60000, 120000, 300000];
-export function rescheduleOrExpire(id: number, err: string) {
+export async function rescheduleOrExpire(id: number, err: string) {
     try {
-        const row = db.prepare("SELECT attempts, expires_at FROM inbox WHERE id=?").get(id) as any;
+        await ready();
+        const [rows] = await pool.execute("SELECT attempts, expires_at FROM inbox WHERE id=?", [id]);
+        const row = (rows as any[])[0];
         if (!row) return;
         const now = Date.now();
         if (row.expires_at && now >= Number(row.expires_at)) {
-            markInbox(id, "expired", err);
+            await markInbox(id, "expired", err);
             return;
         }
         const attempts = Number(row.attempts || 0) + 1;
         if (attempts > MAX_ATTEMPTS) {
-            markInbox(id, "failed", err);
+            await markInbox(id, "failed", err);
             return;
         }
         const delay = BACKOFF_MS[Math.min(attempts - 1, BACKOFF_MS.length - 1)];
-        db.prepare(
-            "UPDATE inbox SET status='retry', attempts=?, next_attempt_at=?, last_error=?, updated_at=? WHERE id=?"
-        ).run(attempts, now + delay, err ? String(err).slice(0, 300) : null, now, id);
+        await pool.execute("UPDATE inbox SET status='retry', attempts=?, next_attempt_at=?, last_error=?, updated_at=? WHERE id=?", [
+            attempts,
+            now + delay,
+            err ? String(err).slice(0, 300) : null,
+            now,
+            id
+        ]);
     } catch {
         /* ignore */
     }
 }
 
 // 到点可重试的入站（泵每 N 秒拉一次）
-export function dueRetries(now: number, limit = 10): Array<{ id: number; evt: any; expiresAt: number }> {
+export async function dueRetries(now: number, limit = 10): Promise<Array<{ id: number; evt: any; expiresAt: number }>> {
     try {
-        const rows = db
-            .prepare(
-                "SELECT id, evt, expires_at FROM inbox WHERE status='retry' AND next_attempt_at<=? AND (expires_at=0 OR expires_at>?) ORDER BY next_attempt_at LIMIT ?"
-            )
-            .all(now, now, limit) as any[];
-        return rows.map((r) => ({ id: Number(r.id), evt: JSON.parse(r.evt), expiresAt: Number(r.expires_at || 0) }));
+        await ready();
+        const [rows] = await pool.execute(
+            "SELECT id, evt, expires_at FROM inbox WHERE status='retry' AND next_attempt_at<=? AND (expires_at=0 OR expires_at>?) ORDER BY next_attempt_at LIMIT ?",
+            [now, now, limit]
+        );
+        return (rows as any[]).map((r) => ({ id: Number(r.id), evt: JSON.parse(r.evt), expiresAt: Number(r.expires_at || 0) }));
     } catch {
         return [];
     }
 }
 
-export function stats() {
+export async function stats() {
     try {
-        const inbox = db.prepare("SELECT status, COUNT(*) c FROM inbox GROUP BY status").all() as any[];
-        const outbox = db.prepare("SELECT status, COUNT(*) c FROM outbox GROUP BY status").all() as any[];
-        return { inbox, outbox, file: FILE };
-    } catch {
-        return { inbox: [], outbox: [], file: FILE };
+        await ready();
+        const [inbox] = await pool.query("SELECT status, COUNT(*) c FROM inbox GROUP BY status");
+        const [outbox] = await pool.query("SELECT status, COUNT(*) c FROM outbox GROUP BY status");
+        // guard 每 60s 调一次：MySQL 恢复后在这里撤掉告警
+        if (runtime.hasAlert("db-down")) runtime.clearAlert("db-down");
+        return { inbox: inbox as any[], outbox: outbox as any[], file: dbFile };
+    } catch (e) {
+        runtime.alert("db-down", "error", `MySQL 查询失败：${String(e).slice(0, 140)}`);
+        return { inbox: [], outbox: [], file: dbFile };
     }
 }
 
 // —— memory / kv / image_seen 低层读写 ——
-export function memRows(key: string) {
+export async function memRows(key: string) {
     try {
-        return db.prepare("SELECT id, role, content FROM memory WHERE session_key=? ORDER BY id").all(key) as any[];
+        await ready();
+        const [rows] = await pool.execute("SELECT id, role, content FROM memory WHERE session_key=? ORDER BY id", [key]);
+        return rows as any[];
     } catch {
         return [];
     }
 }
-export function memInsert(key: string, role: string, content: string) {
+export async function memInsert(key: string, role: string, content: string) {
     try {
-        db.prepare("INSERT INTO memory(session_key,role,content,ts) VALUES(?,?,?,?)").run(key, role, content, Date.now());
+        await ready();
+        await pool.execute("INSERT INTO memory(session_key,role,content,ts) VALUES(?,?,?,?)", [key, role, content, Date.now()]);
     } catch {
         /* ignore */
     }
 }
-export function memDeleteIds(ids: number[]) {
+export async function memDeleteIds(ids: number[]) {
     if (!ids.length) return;
     try {
-        const stmt = db.prepare("DELETE FROM memory WHERE id=?");
-        for (const id of ids) stmt.run(id);
+        await ready();
+        const marks = ids.map(() => "?").join(",");
+        await pool.execute(`DELETE FROM memory WHERE id IN (${marks})`, ids);
     } catch {
         /* ignore */
     }
 }
-export function memKeys(): string[] {
+export async function memKeys(): Promise<string[]> {
     try {
-        return (db.prepare("SELECT DISTINCT session_key k FROM memory").all() as any[]).map((r) => String(r.k));
+        await ready();
+        const [rows] = await pool.query("SELECT DISTINCT session_key k FROM memory");
+        return (rows as any[]).map((r) => String(r.k));
     } catch {
         return [];
     }
 }
-export function kvAll(scope: string) {
+export async function kvAll(scope: string) {
     const out: Record<string, any> = {};
     try {
-        for (const r of db.prepare("SELECT k, v FROM kv WHERE scope=?").all(scope) as any[]) {
+        await ready();
+        const [rows] = await pool.execute("SELECT k, v FROM kv WHERE scope=?", [scope]);
+        for (const r of rows as any[]) {
             try {
                 out[r.k] = JSON.parse(r.v);
             } catch {
@@ -439,62 +671,94 @@ export function kvAll(scope: string) {
     }
     return out;
 }
-export function kvSet(scope: string, k: string, v: any) {
+export async function kvSet(scope: string, k: string, v: any) {
     try {
-        db.prepare("INSERT OR REPLACE INTO kv(scope,k,v,ts) VALUES(?,?,?,?)").run(scope, k, JSON.stringify(v), Date.now());
+        await ready();
+        await pool.execute("INSERT INTO kv(scope,k,v,ts) VALUES(?,?,?,?) ON DUPLICATE KEY UPDATE v=VALUES(v)", [
+            scope,
+            k,
+            JSON.stringify(v),
+            Date.now()
+        ]);
     } catch {
         /* ignore */
     }
 }
-export function kvDel(scope: string, k: string) {
+export async function kvDel(scope: string, k: string) {
     try {
-        db.prepare("DELETE FROM kv WHERE scope=? AND k=?").run(scope, k);
+        await ready();
+        await pool.execute("DELETE FROM kv WHERE scope=? AND k=?", [scope, k]);
     } catch {
         /* ignore */
     }
 }
-export function seenGet(base: string): number {
+export async function seenGet(base: string): Promise<number> {
     try {
-        const r = db.prepare("SELECT ts FROM image_seen WHERE base=?").get(base) as any;
+        await ready();
+        const [rows] = await pool.execute("SELECT ts FROM image_seen WHERE base=?", [base]);
+        const r = (rows as any[])[0];
         return r ? Number(r.ts) || 0 : 0;
     } catch {
         return 0;
     }
 }
-export function seenSet(base: string, ts: number) {
+export async function seenSet(base: string, ts: number) {
     try {
-        db.prepare("INSERT OR REPLACE INTO image_seen(base,ts) VALUES(?,?)").run(base, ts);
-        const c = Number((db.prepare("SELECT COUNT(*) c FROM image_seen").get() as any)?.c || 0);
-        if (c > 500) db.prepare("DELETE FROM image_seen WHERE base IN (SELECT base FROM image_seen ORDER BY ts ASC LIMIT ?)").run(c - 300);
+        await ready();
+        await pool.execute("INSERT INTO image_seen(base,ts) VALUES(?,?) ON DUPLICATE KEY UPDATE ts=VALUES(ts)", [base, ts]);
+        const [rows] = await pool.query("SELECT COUNT(*) c FROM image_seen");
+        const c = Number((rows as any[])[0]?.c || 0);
+        if (c > 500) await pool.execute("DELETE FROM image_seen ORDER BY ts ASC LIMIT ?", [c - 300]);
     } catch {
         /* ignore */
     }
 }
 
 // 当日统计（运营报告用）：入站数 / 成功发送数 / 失败 / 待重试 / 回复最多会话
-export function dailyStats(sinceTs: number) {
+export async function dailyStats(sinceTs: number) {
     try {
-        const inboxIn = Number((db.prepare("SELECT COUNT(*) c FROM inbox WHERE created_at>=?").get(sinceTs) as any)?.c || 0);
-        const out = Number((db.prepare("SELECT COUNT(*) c FROM outbox WHERE status='sent' AND sent_at>=?").get(sinceTs) as any)?.c || 0);
-        const failedIn = Number((db.prepare("SELECT COUNT(*) c FROM inbox WHERE status='failed' AND updated_at>=?").get(sinceTs) as any)?.c || 0);
-        const retryNow = Number((db.prepare("SELECT COUNT(*) c FROM inbox WHERE status='retry'").get() as any)?.c || 0);
-        const outboxFailed = Number((db.prepare("SELECT COUNT(*) c FROM outbox WHERE status='failed'").get() as any)?.c || 0);
-        const top = db.prepare("SELECT COALESCE(target,'') t, COUNT(*) c FROM outbox WHERE status='sent' AND sent_at>=? GROUP BY target ORDER BY c DESC LIMIT 5").all(sinceTs) as any[];
-        return { inboxIn, out, failedIn, retryNow, outboxFailed, topTargets: top.map((x) => ({ target: String(x.t), c: Number(x.c) })) };
+        await ready();
+        const count = async (sql: string, args: any[]) => {
+            const [rows] = await pool.execute(sql, args);
+            return Number((rows as any[])[0]?.c || 0);
+        };
+        const inboxIn = await count("SELECT COUNT(*) c FROM inbox WHERE created_at>=?", [sinceTs]);
+        const out = await count("SELECT COUNT(*) c FROM outbox WHERE status='sent' AND sent_at>=?", [sinceTs]);
+        const failedIn = await count("SELECT COUNT(*) c FROM inbox WHERE status='failed' AND updated_at>=?", [sinceTs]);
+        const retryNow = await count("SELECT COUNT(*) c FROM inbox WHERE status='retry'", []);
+        const outboxFailed = await count("SELECT COUNT(*) c FROM outbox WHERE status='failed'", []);
+        const [topRows] = await pool.execute(
+            "SELECT COALESCE(target,'') t, COUNT(*) c FROM outbox WHERE status='sent' AND sent_at>=? GROUP BY target ORDER BY c DESC LIMIT 5",
+            [sinceTs]
+        );
+        return {
+            inboxIn,
+            out,
+            failedIn,
+            retryNow,
+            outboxFailed,
+            topTargets: (topRows as any[]).map((x) => ({ target: String(x.t), c: Number(x.c) }))
+        };
     } catch {
         return { inboxIn: 0, out: 0, failedIn: 0, retryNow: 0, outboxFailed: 0, topTargets: [] as any[] };
     }
 }
 
-// 用 VACUUM INTO 做一致性快照（目标存在会失败，调用方先删）
-export function backupTo(file: string): boolean {
+// 每日逻辑备份：把六张表导出成一个 JSON 文件（数据量很小；恢复时按表 INSERT 回去）。
+// 迁移前是 VACUUM INTO 的单文件快照；MySQL 没有等价物，mysqldump 又依赖外部程序，故用逻辑导出。
+export async function backupTo(file: string): Promise<boolean> {
     try {
-        db.exec("VACUUM INTO '" + String(file).replace(/'/g, "''") + "'");
+        await ready();
+        const payload: any = { version: 1, at: Date.now(), database: dbFile, tables: {} };
+        for (const t of TABLES) {
+            const [rows] = await pool.query(`SELECT * FROM \`${t}\``);
+            payload.tables[t] = rows;
+        }
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, JSON.stringify(payload), "utf8");
         return true;
     } catch (e) {
         console.error("[db] backup failed:", String(e).slice(0, 120));
         return false;
     }
 }
-
-export const dbFile = FILE;

@@ -177,10 +177,10 @@ const SEEN_CAP = 500;
 // 之前的行为是启动即把 lastId 设成库里 MAX(Id)，于是任何一次重启都会静默吞掉
 // 停机窗口内到达的消息（实测 01:12:54 的 toast 就是这样丢的 —— 通知在库里躺着，
 // 机器人重启后把它当历史跳过了）。超出 reply.staleAfterMs 的仍然只归档不回复。
-// P2：接收游标存 node:sqlite 的 meta 表（key=receive-cursor）；旧的 data/receive-cursor.json 由 db 一次性迁入。
-function readCursor() {
+// P2：接收游标存 MySQL 的 meta 表（key=receive-cursor）；旧的 data/receive-cursor.json 由 db 一次性迁入。
+async function readCursor() {
     try {
-        const s = db.getMeta("receive-cursor");
+        const s = await db.getMeta("receive-cursor");
         if (s) {
             const j = JSON.parse(s);
             if (Number.isFinite(Number(j.lastId)) && j.lastFt != null) {
@@ -193,9 +193,9 @@ function readCursor() {
     return null;
 }
 
-function writeCursor(lastId, lastFt) {
+async function writeCursor(lastId, lastFt) {
     try {
-        db.setMeta("receive-cursor", JSON.stringify({ lastId, lastFt: String(lastFt), at: Date.now() }));
+        await db.setMeta("receive-cursor", JSON.stringify({ lastId, lastFt: String(lastFt), at: Date.now() }));
     } catch {
         /* 游标写不进去只影响"重启后补收"，不该拖垮接收 */
     }
@@ -280,7 +280,7 @@ export function startNotifyReceiver(cfg, onEvent) {
         }
     }
 
-    function tick() {
+    async function tick() {
         tickNo += 1;
         const snap = snapshot();
         if (!snap.ok) {
@@ -335,7 +335,7 @@ export function startNotifyReceiver(cfg, onEvent) {
 
             // ---- 基线：优先沿用上次的游标，其次才是"不回放历史" ----
             if (lastId < 0) {
-                const saved = readCursor();
+                const saved = await readCursor();
                 if (saved) {
                     lastId = saved.lastId;
                     lastFt = saved.lastFt;
@@ -392,7 +392,7 @@ export function startNotifyReceiver(cfg, onEvent) {
             }
             lastFt = maxFtSeen;
             if (lastId !== cursorWritten) {
-                writeCursor(lastId, lastFt);
+                await writeCursor(lastId, lastFt);
                 cursorWritten = lastId;
             }
 

@@ -7,18 +7,18 @@
 > 代价是所有动作都走真实 UI，所以它独占一台桌面、不能和真人抢鼠标。
 > 但经过「协议直达开会话 + 常驻 UI 执行器」优化后，一条回复已从 ~47s 压到 **~15s**。
 
-- **纯 Node 运行**：零 `npm install`，`node src/index.ts` 直接跑（Node **≥22.18**，原生跑 `.ts`；22 / 24 / 26 实测可用）
+- **纯 Node 运行**：唯一 npm 依赖 `mysql2`（`npm install` 一次），`node src/index.ts` 直接跑（Node **≥22.18**，原生跑 `.ts`；22 / 24 / 26 实测可用）
 - **零注入**：不 patch QQ、不 hook 进程、不解析私有协议、不改 QQ 任何文件
 - **发送提速**：S26「QQ 协议直达会话」+ S23「常驻 UI 执行器」+ 不拆条（见下）
 - **自带 WebUI**：`http://127.0.0.1:8787`，首次使用就能在界面里填**全部配置**（账号/接收/联网/模型/控制台），不碰文件
 - **会联网**：模型自己判断要不要查（function calling），不是关键词触发
 - **能看图**：从 QQ 本地缩略图取图，交给多模态模型描述
 - **记得住**：会话记忆、防重复、免打扰
-- **持久化**：消息队列、会话记忆、插件 KV、接收游标、图片去重全部在 Node 内置 `node:sqlite`（`data/bot.db`，WAL）——入站去重、崩溃不丢、发送审计；**模型/网络抖动自动退避重试、发送失败自动重发**（已发出的不重复），依然零依赖
+- **持久化**：消息队列、会话记忆、插件 KV、接收游标、图片去重全部在 **MySQL 8.x**（库 `qqbot`，utf8mb4）——入站去重、崩溃不丢、发送审计；**模型/网络抖动自动退避重试、发送失败自动重发**（已发出的不重复）；首次启动自动导入旧 `data/bot.db`；MySQL 故障时降级为"不落库仍回复"
 - **稳定性自检**：进程内每 60s 巡检 QQ 进程 / 绑定 / 窗口 / 接收器 / 队列，异常进 WebUI 告警；接收器连续读失败自动重建（拉起 QQ/重绑等危险动作交外部 watchdog，避免互相抢重启）
-- **长期记忆**：私聊里明确说过的个人信息 / 偏好记入 `bot.db`，跨上下文窗口仍记得（内置插件 `long-memory`；群聊不启用，避免多人串事实）
+- **长期记忆**：私聊里明确说过的个人信息 / 偏好记入 MySQL，跨上下文窗口仍记得（内置插件 `long-memory`；群聊不启用，避免多人串事实）
 - **媒体独立队列**：看图 / 读文件在独立队列里做，完成后合成文本回主链——不阻塞其它消息；图片"通知/缩略图"两通道自动去重
-- **运维自愈**：每日自动备份 `bot.db`（`data/backups/`，留 7 份）+ 每日运行报告（`data/reports/`）；开机自启 / 心跳 / 告警 / WebUI 监控已具备
+- **运维自愈**：每日逻辑备份业务库（`data/backups/bot-YYYY-MM-DD.json`，留 7 份）+ 每日运行报告（`data/reports/`）；开机自启 / 心跳 / 告警 / WebUI 监控已具备
 
 ---
 
@@ -80,7 +80,8 @@ QQ（NTQQ）收到消息会弹 Windows toast。toast 的 XML 就落在
 
 - Windows 10 / 11（发送依赖 Win32 UI 自动化，只支持 Windows）
 - [NTQQ](https://im.qq.com/)（QQ 9.x 桌面版；实测 9.9.31 / 9.9.37）
-- Node.js **≥ 22.18**（需要 `node:sqlite` 与原生 TS；22/24/26 均可，零依赖、无需 `npm install`）
+- Node.js **≥ 22.18**（需要 `node:sqlite` 读通知库与原生 TS；22/24/26 均可）+ `npm install`（装 mysql2 驱动）
+- **MySQL 8.x**（本机服务；可用 `tools/mysql-setup.ps1` 一键装免安装版并建库建用户，见下）
 - 一个**专用**的 QQ 号作为机器人账号，并在某台机器上保持登录
 - **强烈建议一台虚拟机**：机器人要抢鼠标；放 VM 里就完全不影响你的主号/日常使用
 
@@ -95,6 +96,24 @@ QQ（NTQQ）收到消息会弹 Windows toast。toast 的 XML 就落在
 - 允许 QQ 弹系统通知（Windows 设置 → 通知 → QQ：开；并关闭「勿扰/专注助手」）
 
 **不要**把 QQ 窗口留在桌面上不管——它开着就不会弹通知。交给 watchdog 最小化即可。
+
+### 1.5 数据库（MySQL 8.x）
+
+机器人需要一个本机 MySQL 8.x 作为业务库（inbox/outbox/记忆/KV/去重）。Windows 上最省事的是免安装版：
+
+```powershell
+# 以管理员身份运行；会解压 C:\mysql、初始化、注册 MySQLBot 服务（开机自启）、建 qqbot 库和用户
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\mysql-setup.ps1 `
+  -Zip C:\Users\<you>\mysql-8.4.5-winx64.zip -RootPass <root密码> -UserPass <bot密码>
+```
+
+然后把 `C:\mysql\bin` 加入 PATH（可选），并在 `config.json` 的 `db` 段填入同一组账号密码：
+
+```json
+"db": { "host": "127.0.0.1", "port": 3306, "user": "qqbot", "password": "<bot密码>", "database": "qqbot" }
+```
+
+首次启动会自动建表；如果目录里存在旧的 `data/bot.db`，会先拷贝一份再一次性导入 MySQL（`meta.imported:sqlite-bot-db` 标记防重复）。
 
 ### 2. 配置（推荐直接用 WebUI，不用改文件）
 
@@ -171,7 +190,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\install-autostart.ps1
   "models": { "default": "deepseek/deepseek-flash", "temperature": 0.8, "maxTokens": 512, "historyTokens": 3000 },
   "providers": [ { "id": "deepseek", "kind": "openai", "baseURL": "https://api.deepseek.com/v1", "apiKey": "sk-...", "models": ["deepseek-flash"] } ],
   "search": { "enabled": true, "provider": "auto", "maxRounds": 2, "maxCalls": 3 },
-  "webui": { "port": 8787, "host": "127.0.0.1", "token": "" }
+  "webui": { "port": 8787, "host": "127.0.0.1", "token": "" },
+  "db": { "host": "127.0.0.1", "port": 3306, "user": "qqbot", "password": "<bot密码>", "database": "qqbot" }
 }
 ```
 
@@ -203,13 +223,17 @@ src/
   webui.ts            管理界面后端（配置 / 日志 / 连通测试 / SSE）
   runtime.ts          运行时状态与环形日志
   heartbeat.ts        心跳与健康信号
-  db.ts               持久化数据库（node:sqlite：inbox/outbox/meta，WAL，入站去重/崩溃恢复）
+  db.ts               持久化数据库（MySQL/mysql2：inbox/outbox/meta/memory/kv/image_seen；旧库自动导入；逻辑备份）
+  guard.ts            进程内每 60s 健康巡检（QQ / 绑定 / 窗口 / 接收器 / 队列）
+  media.ts            图片/文件独立处理队列（描述完成后合成文本回主链）
+  ops.ts              每日逻辑备份（留 7 份）+ 每日运行报告
   dbcrypt.ts / recv-db.ts  历史遗留：NTQQ 库解密 / db 模式接收（已不推荐）
 tools/                所有 PowerShell 辅助（必须 ASCII-only，见下）
   executor.ps1        S23 常驻 UI 执行器（powershell -STA 长驻，stdin/stdout 命令循环）
   open-url.ps1        S26 协议直达（ShellExecute QQ 协议打开会话）
   ui-rect / click / paste / clear / probe / restore / focus-ok …  单动作脚本 + 执行器回退目标
   doctor / recover / watchdog / install-autostart / session-state …  运维
+  mysql-setup.ps1     MySQL 8.x 免安装部署（初始化 / 注册服务 / 建库建用户）
   test-ask / selftest-send / test-plain / test-web / test-vision / mock-llm  调试与自检
 webui/                前端三件套（无构建、无框架）
 plugins/              示例插件
@@ -259,6 +283,7 @@ HANDOFF.md            开发全过程记录（踩坑日记，最有信息量的�
 7. **图片有边界**：多人同时发图可能串会话；表情走 `Emoji` 目录；"图里套图"只能看到文字。
 8. **断网 / 模型临时故障**：会自动**退避重试**（默认在 `staleAfterMs`≈10 分钟内、最多 5 次），不再"直接丢弃"；但过期仍**不回旧答案**（会重新生成，不补发几分钟前的回答）。
 9. **合规**：这是自动化操作真实账号，行为等同于人在用 QQ。请遵守腾讯的服务条款，只用自己可控的账号，不要用来群发、营销或骚扰。
+10. **依赖本机 MySQL**：服务不可用时消息仍会处理（降级为不落库），但去重/退避重试/发送审计暂时失效；异常先 `Get-Service MySQLBot` 确认服务在跑。
 
 ---
 

@@ -20,14 +20,14 @@ import * as db from "./db.ts";
 // 8 MiB 原图 -> 约 10.7 MiB 编码后，留足余量。
 const MAX_BYTES = 8 * 1024 * 1024;
 
-// 已处理的图片（md5 -> 处理时间秒），存 node:sqlite 的 image_seen 表（P2 从 data/image-seen.json 迁入）。
+// 已处理的图片（md5 -> 处理时间秒），存 MySQL 的 image_seen 表（P1 从 data/image-seen.json 迁入）。
 // 同一张图有 _0/_720 两个文件，md5 相同，用 md5 做键：任一版处理过，另一版不再触发。
-export function isSeen(key: string) {
-    return db.seenGet(key) > 0;
+export async function isSeen(key: string) {
+    return (await db.seenGet(key)) > 0;
 }
 
-export function markSeen(key: string) {
-    db.seenSet(key, Math.floor(Date.now() / 1000));
+export async function markSeen(key: string) {
+    await db.seenSet(key, Math.floor(Date.now() / 1000));
 }
 
 function monthDir(atMs: number) {
@@ -203,9 +203,9 @@ export async function waitForImage(uin, atMs, tries = 4) {
     // 兜底：处理"同一张图重发"（QQ 不重写缩略图，时间窗必对不上）
     const row = newestThumb(uin, atMs);
     if (row) {
-        const seenAt = db.seenGet(row.base) * 1000;
+        const seenAt = (await db.seenGet(row.base)) * 1000;
         if (Date.now() - seenAt > 30000 && Date.now() - row.mtime < 2 * 3600 * 1000) {
-            markSeen(row.base);
+            await markSeen(row.base);
             return row.path;
         }
     }

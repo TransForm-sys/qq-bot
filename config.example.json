@@ -10,11 +10,18 @@
     "groups": [],
     "minIntervalMs": 1200,
     "maxPerMinute": 8,
-    "readDelayMs": [500, 1600],
+    "readDelayMs": [
+      500,
+      1600
+    ],
     "typingSpeedCps": 14,
     "maxTypingMs": 3500,
     "splitSegments": 2,
-    "quietHours": { "enabled": false, "start": "23:30", "end": "08:00" },
+    "quietHours": {
+      "enabled": false,
+      "start": "23:30",
+      "end": "08:00"
+    },
     "verifySend": true,
     "staleAfterMs": 600000,
     "sendIdleMs": 45000,
@@ -39,7 +46,9 @@
       "kind": "openai",
       "baseURL": "https://api.deepseek.com/v1",
       "apiKey": "sk-替换成你自己的-key",
-      "models": ["deepseek-flash"],
+      "models": [
+        "deepseek-flash"
+      ],
       "enabled": true,
       "priority": 1,
       "rpm": 0,
@@ -47,7 +56,9 @@
       "note": ""
     }
   ],
-  "plugins": { "disabled": [] },
+  "plugins": {
+    "disabled": []
+  },
   "search": {
     "enabled": true,
     "provider": "auto",
@@ -56,5 +67,16 @@
     "maxRounds": 2,
     "maxCalls": 3
   },
-  "webui": { "port": 8787, "host": "127.0.0.1", "token": "" }
+  "webui": {
+    "port": 8787,
+    "host": "127.0.0.1",
+    "token": ""
+  },
+  "db": {
+    "host": "127.0.0.1",
+    "port": 3306,
+    "user": "qqbot",
+    "password": "",
+    "database": "qqbot"
+  }
 }

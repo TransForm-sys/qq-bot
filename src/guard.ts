@@ -61,7 +61,7 @@ export function startGuard(opts: { restartReceiver?: () => Promise<any> | any } 
     const check = async () => {
         const g = await runGuardPs();
         const hb = hbAgeMs();
-        const q = db.stats();
+        const q = await db.stats();
         const queue = {
             inboxRetry: sumStatus(q.inbox, "retry"),
             inboxFailed: sumStatus(q.inbox, "failed"),

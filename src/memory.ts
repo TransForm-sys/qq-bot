@@ -1,10 +1,12 @@
-// 每会话记忆：存在 node:sqlite 的 bot.db `memory` 表（P2 从 data/sessions/*.json 迁入）。
+// 每会话记忆：存在 MySQL 的 `memory` 表（P1 从 data/sessions/*.json 迁入）。
 //
 // 两重上限（消除 R-116 会话超长静默死亡）：
 //   1) 条数上限 CAP
 //   2) token 预算（默认 3000）：从最旧的开始丢，保证喂给模型的上下文不会撑爆
 // 只按条数截断是不够的：40 条长消息轻松超过 8k token，模型直接返回 400，
 // 之后这个会话就再也不回了，而且日志里只有一条 llm-error。
+//
+// 2026-12：数据库换成 MySQL 后，本模块读写全部改为 async（调用方 await）。
 import * as db from "./db.ts";
 
 const CAP = 40;
@@ -25,13 +27,14 @@ export function estTokens(text) {
     return Math.ceil(cjk / 1.6 + other / 4);
 }
 
-export function load(key) {
-    return db.memRows(key).map((r) => ({ role: r.role, content: r.content }));
+export async function load(key) {
+    const rows = await db.memRows(key);
+    return rows.map((r) => ({ role: r.role, content: r.content }));
 }
 
-export function append(key, role, content, budgetTokens = 3000) {
-    db.memInsert(key, role, content);
-    const rows = db.memRows(key);
+export async function append(key, role, content, budgetTokens = 3000) {
+    await db.memInsert(key, role, content);
+    const rows = await db.memRows(key);
     const del = [];
     while (rows.length > CAP) {
         del.push(rows[0].id);
@@ -46,14 +49,14 @@ export function append(key, role, content, budgetTokens = 3000) {
             total -= estTokens(d.content) + 4;
         }
     }
-    if (del.length) db.memDeleteIds(del);
+    if (del.length) await db.memDeleteIds(del);
     return rows.map((m) => ({ role: m.role, content: m.content }));
 }
 
-export function trimAll(budgetTokens = 3000) {
+export async function trimAll(budgetTokens = 3000) {
     let n = 0;
-    for (const key of db.memKeys()) {
-        const rows = db.memRows(key);
+    for (const key of await db.memKeys()) {
+        const rows = await db.memRows(key);
         if (!rows.length) continue;
         const del = [];
         let total = rows.reduce((s, m) => s + estTokens(m.content) + 4, 0);
@@ -68,7 +71,7 @@ export function trimAll(budgetTokens = 3000) {
             total -= estTokens(d.content) + 4;
         }
         if (del.length) {
-            db.memDeleteIds(del);
+            await db.memDeleteIds(del);
             n += 1;
         }
     }

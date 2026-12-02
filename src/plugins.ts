@@ -35,21 +35,33 @@ function ensureDirs() {
     fs.mkdirSync(KV_DIR, { recursive: true });
 }
 
-function kvFor(name) {
-    // P2：插件 KV 存 node:sqlite 的 kv 表（scope=插件名）；旧 data/plugins/*.json 由 db 一次性迁入。
+// P2：插件 KV 存 MySQL 的 kv 表（scope=插件名）；旧 data/plugins/*.json 由 db 一次性迁入。
+// 插件侧保持同步 API（get/set/del/all 写法不变）：加载时把该 scope 全部读进内存缓存，
+// 写操作先进缓存，再串行异步落库（_flush 供重载前等待未完成的写入）。
+function kvFor(name, initial) {
+    const cache = new Map(Object.entries(initial || {}));
+    let pending = Promise.resolve();
+    const queue = (fn) => {
+        pending = pending.then(fn).catch((e) => {
+            console.error(`[plugin:${name}] kv 写库失败:`, String(e).slice(0, 160));
+        });
+        return pending;
+    };
     return {
         get: (k, dflt) => {
-            const o = db.kvAll(name);
-            return k in o ? o[k] : dflt;
+            return cache.has(k) ? cache.get(k) : dflt;
         },
         set: (k, v) => {
-            db.kvSet(name, k, v);
+            cache.set(k, v);
+            queue(() => db.kvSet(name, k, v));
             return v;
         },
         del: (k) => {
-            db.kvDel(name, k);
+            cache.delete(k);
+            queue(() => db.kvDel(name, k));
         },
-        all: () => db.kvAll(name)
+        all: () => Object.fromEntries(cache),
+        _flush: () => pending
     };
 }
 
@@ -75,7 +87,17 @@ class PluginManager {
             await this.loadOne(name, file);
         }
         // 删掉的插件从内存里移除
-        for (const key of [...this.entries.keys()]) if (!seen.has(key)) this.entries.delete(key);
+        for (const key of [...this.entries.keys()]) {
+            if (!seen.has(key)) {
+                const old = this.entries.get(key);
+                try {
+                    if (old?.flush) await old.flush();
+                } catch {
+                    /* ignore */
+                }
+                this.entries.delete(key);
+            }
+        }
         this.loadedAt = Date.now();
         return this.list();
     }
@@ -83,13 +105,22 @@ class PluginManager {
     async loadOne(name, file) {
         const prev = this.entries.get(name);
         try {
+            // 重载前先等旧实例把未完成的 KV 写入刷完，避免"刚写的值重载后丢了"
+            if (prev?.flush) {
+                try {
+                    await prev.flush();
+                } catch {
+                    /* ignore */
+                }
+            }
             const stat = fs.statSync(file);
             const url = `${pathToFileURL(file).href}?v=${stat.mtimeMs}`;
             const mod = await import(url);
+            const kv = kvFor(name, await db.kvAll(name));
             const ctx = {
                 cfg: () => store.get(),
                 log: (...a) => console.log(`[plugin:${name}]`, ...a),
-                kv: kvFor(name),
+                kv,
                 chat: (messages, opts) => llmChat(store.get(), messages, opts),
                 dir: ROOT
             };
@@ -107,7 +138,8 @@ class PluginManager {
                 hooks,
                 error: "",
                 failCount: 0, // 新实例重新计数：否则「重载」无法恢复一个被停用的插件
-                loadedAt: Date.now()
+                loadedAt: Date.now(),
+                flush: () => kv._flush()
             };
             this.entries.set(name, entry);
             if (typeof hooks.onStartup === "function") {

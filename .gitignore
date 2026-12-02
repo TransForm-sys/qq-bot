@@ -9,7 +9,7 @@ data/
 *.bmp
 *.png.tmp
 
-# 依赖与工具目录（本项目零依赖，正常不会出现）
+# 依赖与工具目录（mysql2 等，npm install 生成）
 node_modules/
 
 # 编辑器 / 系统
