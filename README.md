@@ -19,7 +19,7 @@
 - **窗口自愈**：改分辨率 / QQ 重启后 PID 变化会让绑定失效——guard 每 60s 只读扫描 QQ 主窗口（session 1），失效时自动重绑 `data/bot-pid.txt`；窗口被意外摆回前台时自动收回（QQ 只有后台/最小化才弹通知）。发送链路遇到绑定失效也会先自动重找一次。所有 UI 脚本使用 **per-monitor v2 DPI 感知**，改分辨率/缩放后点击与截图坐标不会漂
 - **长期记忆**：私聊里明确说过的个人信息 / 偏好记入 MySQL，跨上下文窗口仍记得（内置插件 `long-memory`；群聊不启用，避免多人串事实）
 - **媒体独立队列**：看图 / 读文件在独立队列里做，完成后合成文本回主链——不阻塞其它消息；图片"通知/缩略图"两通道自动去重
-- **运维自愈**：每日逻辑备份业务库（`data/backups/bot-YYYY-MM-DD.json`，留 7 份）+ 每日运行报告（`data/reports/`）；开机自启 / 心跳 / 告警 / WebUI 监控已具备
+- **运维自愈**：每日逻辑备份业务库（`data/backups/bot-YYYY-MM-DD.json`，留 7 份）+ 每日运行报告（`data/reports/`）；开机自启 / 心跳 / 告警 / WebUI 监控已具备；**心跳看门狗**（计划任务，每 2 分钟）在进程丢失 / 多实例 / 心跳停写 210s 时自动重启，覆盖睡眠唤醒后的假死
 
 ---
 
@@ -239,6 +239,7 @@ tools/                所有 PowerShell 辅助（必须 ASCII-only，见下）
   doctor / recover / watchdog / install-autostart / session-state …  运维
   mysql-setup.ps1     MySQL 8.x 免安装部署（初始化 / 注册服务 / 建库建用户）
   find-qq.ps1         只读扫描 QQ 主窗口（pid/hwnd/几何），窗口自愈用
+  heartbeat-watch.ps1 心跳看门狗（计划任务每 2 分钟；进程丢失/假死自动重启）
   test-ask / selftest-send / test-plain / test-web / test-vision / mock-llm  调试与自检
 webui/                前端三件套（无构建、无框架）
 plugins/              示例插件

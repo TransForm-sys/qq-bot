@@ -3195,3 +3195,44 @@ bot 内首次巡检 (session1)  -> guard={"ok":true,"checks":{"qq":8,"botPidAliv
 - 绑定的是"进程 PID"，具体窗口仍由 `ui-rect.ps1` 的"最大可见 + 恢复托盘"逻辑决定；最小化时的假 rect 不参与点击坐标。
 - 多 QQ 账号同时登录时 `ambiguous=true`：仍会选窗口最大者，但会在日志/动作里提示；可关闭 `autoBindWindow` 手工绑定。
 - 自动收回最长延迟约 2 分钟（两个巡检周期）；这段时间里窗口在前台收到的消息只有归档、没有通知（QQ 不弹 toast），属已知代价。
+
+---
+
+## 45. 2026-12-02 睡眠假死事故：VM 自动睡眠 → 唤醒后 bot 事件循环卡死
+
+### 45.1 现象
+
+用户 20:58 发消息："通知弹了，但 bot 的 PowerShell 界面没有这条消息"。
+
+- 随后整台 VM 不可达：`172.25.218.55` ping 全丢（ICMP 被防火墙挡），但 22 端口在唤醒后可用；`vmwp` 进程存在。
+- 唤醒后检查：bot 进程 372 **存活但 CPU 增量 0**、`/api/state` 超时、`heartbeat_age=3505s`（约 58 分钟没写心跳）。
+- 通知库里有 `Id=36`（HandlerId=180，QQ）**比游标 `lastId=32` 新**——通知在库里躺着，但接收循环已经死了，所以没消费。
+
+### 45.2 根因
+
+1. **VM 空闲约 2 小时后进入 S3 睡眠**（Windows 默认电源计划）。睡眠期间系统冻结：不弹通知、不跑 receiver、不写心跳。20:58 的消息实际从未到达 VM（唤醒后 QQ 才补弹离线通知，写入 Id=36）。
+2. **唤醒后 Node 进程假死**：进程还在，但事件循环不再执行——心跳停写、HTTP 不响应、接收定时器不触发。不是数据库/通知解析问题（重启后同一条通知可正常补收）。
+
+### 45.3 处置
+
+- **重启 bot**：receiver 从游标补收 `Id=36`（`toast-36` 处理完成），积压消息的回复（outbox 18/19）真实发送成功（`sent`）。
+- **关闭睡眠/休眠**（交互式 PowerShell 管理员）：
+  ```
+  powercfg /change standby-timeout-ac 0
+  powercfg /change hibernate-timeout-ac 0
+  powercfg /hibernate off
+  ```
+  实测 `STANDBYIDLE` 交流电源 = `0x00000000`（直流仍 600s，VM 无电池可忽略）。
+- **新增 `tools/heartbeat-watch.ps1` + 计划任务 `QQBotWatch`**（每 2 分钟，`/it /rl highest`）：
+  - 没有 bot 进程 → 立即清残留 + `Start-ScheduledTask QQBotRun` 拉起；
+  - 出现多实例 → 全部停掉再拉起单实例；
+  - 心跳超过 210s 未更新且进程存活超 5 分钟 → 判定事件循环卡死，重启；
+  - 日志写 `data/watchdog.log`。
+- **验证**：手动停掉 bot → 手动触发 `QQBotWatch` → 10s 内新进程 PID 2644（session 1），`/api/state` 正常、窗口 `minimized`、`alerts=[]`；`watchdog.log` 记录 `restart: bot process missing`。
+
+### 45.4 经验
+
+- **睡眠期间 WPN 不会补发 QQ 消息**；唤醒后 QQ 可能补弹离线通知（Id 36 即如此），但 bot 必须活着才能消费。
+- "进程还在"不可信：睡眠/唤醒后 Node 可能假死。心跳看门狗是唯一能兜住这种情况的东西。
+- 看门狗必须跑在**交互式 session 1**（与 bot 相同），才能 `Start-ScheduledTask QQBotRun` 把 bot 拉回桌面会话。
+- 附带注意：在 bot 的 PowerShell 控制台里用鼠标**选中文字**会触发 QuickEdit 暂停输出，极端情况下也会卡死进程；看日志时别选文本，按 Esc/Enter 恢复。
