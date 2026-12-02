@@ -2976,7 +2976,7 @@ lastInbox {"id":1,"status":"done","msg_key":"s26-..."}
 - **定时泵**：`index.ts` 每 10 秒 `engine.pumpRetries()` 拉"到点可重试"的入站（串行链内，不与正常消息抢 UI）。重启后 `status='retry'` 的行也在，会继续按 `next_attempt_at` 重试。
 - **记忆不污染**（关键）：调模型前**不落 user 记忆**，LLM 成功后才**幂等落库**（上一条已是同一条 user 则跳过）；重试时构建 prompt 会去掉"上次失败遗留的同一条 user 尾巴"。重试还跳过限流与"读延迟"（`isRetry`）。
 - **验证**：正常路径 test-s26 仍 PASS（inbox `done` / outbox `sent`，回复正常）；`next_attempt_at` 列迁移成功。
-- **尚未跑**：故障注入测试（把 baseURL 指到死端口观测 15s/30s/60s 退避曲线）——建议低峰期用临时端点验证一次。
+- **故障注入已实测（2026-12-01）**：临时把 deepseek 指向死端口 `127.0.0.1:59999` → `test-s26` 触发 → LLM `fetch failed`（llm-network）→ `inbox{status:"retry", attempts:1, next_attempt_at≈+15s, expires_at, last_error:"fetch failed"}`；恢复 baseURL 后约 18s 被退避泵重跑（`bot.jsonl`：`llm-offline`(首败) → `in`(重试) → `out`(回复真发出)）→ `inbox{status:"done", attempts:1}`、`outbox{sent}`。**退避 / 过期 / 记忆不污染均按预期工作。**
 - **未做（下一步）**：outbox 后台**重发消费者**（发送失败跨重启重发 + 幂等去重）、memory/KV/游标入库。
 
 > 一句话（P1.5）：**模型/网络临时故障不再"直接丢"，而是 10 分钟内退避重试（≤5 次）；过期仍不回旧答案。发送失败的重发与 memory 入库留待下一步。**
