@@ -2,7 +2,7 @@
 # Run in the VM console as Administrator:  powershell -NoProfile -ExecutionPolicy Bypass -File enable-autologon.ps1
 # The password is typed locally (hidden) and stored in the Winlogon registry value; it is NOT sent anywhere.
 # Use -Disable to turn auto-logon off again.
-param([switch]$Disable)
+param([switch]$Disable, [switch]$Force)
 
 $ErrorActionPreference = 'Stop'
 $key = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
@@ -12,6 +12,19 @@ if ($Disable) {
     Remove-ItemProperty -Path $key -Name DefaultPassword -ErrorAction SilentlyContinue
     Write-Output 'AUTOLOGON_DISABLED'
     exit 0
+}
+
+# A Microsoft account signs in with a PIN (Windows Hello) in day-to-day use, but
+# AutoAdminLogon needs the real account PASSWORD. Detect and refuse to avoid a
+# silent "still stuck at the sign-in screen" after reboot.
+$acc = Get-LocalUser -Name $env:USERNAME -ErrorAction SilentlyContinue
+if ($acc -and $acc.PrincipalSource -eq 'MicrosoftAccount' -and -not $Force) {
+    Write-Output 'WARNING_MSA_ACCOUNT'
+    Write-Output 'This account is a Microsoft account. Your 6-digit PIN is NOT a password and cannot be used for auto-logon.'
+    Write-Output 'Recommended: Settings -> Accounts -> Your info -> Sign in with a local account instead, set a password, then run this script again.'
+    Write-Output 'Alternative: use the Microsoft account password (Account -> Sign-in options) and set DefaultDomainName=MicrosoftAccount (less reliable, may break with 2FA/passwordless).'
+    Write-Output 'Use -Force to write settings anyway.'
+    exit 2
 }
 
 Write-Output ("User: {0}\{1}" -f $env:COMPUTERNAME, $env:USERNAME)

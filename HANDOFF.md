@@ -3279,4 +3279,8 @@ bot 内首次巡检 (session1)  -> guard={"ok":true,"checks":{"qq":8,"botPidAliv
 - 脚本已部署到 VM 并做语法校验（未执行：需要用户在 VM 控制台输入密码）。
   - **2026-12-02 回填**：用户已在 VM 内执行，`AutoAdminLogon=1`；`NoLockScreen=1`、屏保锁已关。
 - 用户反馈：Hyper-V 强制打开**增强会话**时会卡在锁屏。已确认方案：宿主机关闭“允许增强会话模式”，统一用基本会话（Console session 1）。
+- **2026-12-02 新发现：MSA 账户 + PIN 无法自动登录**。实测 `<you>` 为 `PrincipalSource=MicrosoftAccount`；用户提供的 `<pin>` 用真实登录接口（`LogonUser`）在 `<host>` / `.` / `MicrosoftAccount` 三个域全部失败（错误 1326）——它是 6 位 Windows Hello PIN，不是账户密码，`AutoAdminLogon` 只接受真实密码。
+  - 推荐：设置 → 账户 → 账户信息 → **改用本地账户登录**，设置密码后重跑 `enable-autologon.ps1`（同一用户配置文件，QQ 登录态/通知库/项目数据都不迁移）。
+  - 备选：使用 Microsoft 账户密码 + `DefaultDomainName=MicrosoftAccount`；对启用了 2FA/无密码的账户不可靠。
+  - `enable-autologon.ps1` 已加 MSA 检测：默认拒绝执行并打印指引，`-Force` 可强制写入。
 - 待用户配置完成后重启 VM 验证：预期自动登录 → QQ 自动启动 → bot 在 1~2 分钟内上线并恢复收发；结果回填本节。
