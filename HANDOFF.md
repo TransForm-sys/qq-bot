@@ -3286,6 +3286,8 @@ bot 内首次巡检 (session1)  -> guard={"ok":true,"checks":{"qq":8,"botPidAliv
 - **2026-12-02 回填（26H2）**：VM 为 Windows 11 **26H2（build 26300.9974）**，设置里**已没有“改用本地账户登录”入口**。改为走 MSA 模式：邮箱 `13***@163.com`，用户需先在 account.microsoft.com 重置/确认微软账户密码（PIN 无效）。
   - `enable-autologon.ps1` 已升级：`-Msa` 模式会提示邮箱（自动带出注册表里检测到的地址）和密码，先调用 `LogonUser(email,'MicrosoftAccount',pwd)` 验证，通过才写 `AutoAdminLogon=1 / DefaultUserName=email / DefaultDomainName=MicrosoftAccount`；失败打印 `MSA_LOGON_TEST_FAILED` 不落盘。
 - 待用户配置完成后重启 VM 验证：预期自动登录 → QQ 自动启动 → bot 在 1~2 分钟内上线并恢复收发；结果回填本节。
+  - **2026-12-03 10:19 重启验证成功**：VM 自动登录（`Win32_ComputerSystem.UserName=<host>\<you>`，无需人工输入 PIN/密码）；QQ 自启（4 进程）；bot 由 `QQBotRun` 拉起（PID 10544，session 1）；心跳 46s；`AutoAdminLogon=1` 保持；`QQBotWatch` 日志出现 `OK pid=10544`。
+  - 重启后 `winfind-rebind` 自动把 `bot-pid.txt` 从旧 PID 换成新的 QQ 主进程 11368；`db-preflight` 通过；`data/backups/bot-2026-12-03.json` 生成；receiver handler=180、lastId=44，窗口 minimized、alerts=0。
 
 ---
 
