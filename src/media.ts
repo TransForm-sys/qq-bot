@@ -18,7 +18,7 @@ const seenBase = new Set();
 const handledAt = new Map(); // sessionKey -> last handled ms
 
 function sessionKey(evt) {
-    return evt.kind === "group" ? `g-${evt.groupName || evt.groupId || ""}` : `p-${evt.peerUin || ""}`;
+    return evt.kind === "group" ? `g-${evt.groupId || evt.groupName || ""}` : `p-${evt.peerUin || ""}`;
 }
 function baseOf(p) {
     return path.basename(String(p)).replace(/_(\d+)?\.(png|jpe?g|webp)$/i, "");
@@ -49,7 +49,7 @@ async function processImage(evt, dispatch) {
         if (seenBase.has(base)) return;
         seenBase.add(base);
         try {
-            markSeen(base);
+            await markSeen(base);
         } catch {
             /* ignore */
         }

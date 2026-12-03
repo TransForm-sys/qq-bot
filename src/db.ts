@@ -37,11 +37,14 @@ function dbCfg() {
 }
 const CONN = dbCfg();
 export const dbFile = `mysql://${CONN.user}@${CONN.host}:${CONN.port}/${CONN.database}`;
+// 回环连接才允许明文取 RSA 公钥；远程库必须自己配 TLS（allowPublicKeyRetrieval 只在
+// caching_sha2 首次认证时需要，明文下等于把密码交换暴露给中间人）。
+const LOOPBACK = ["127.0.0.1", "localhost", "::1"].includes(CONN.host);
 
 // 单进程、低并发：小连接池足够；超时/断线由 mysql2 的 keepAlive + 重连兜底。
 // supportBigNumbers: 时间戳用 BIGINT 存毫秒，取回来保持 number。
 // allowPublicKeyRetrieval: MySQL 8 默认 caching_sha2_password，首次（服务重启后）认证
-// 需要从服务端取 RSA 公钥；只连 127.0.0.1，接受该风险，否则服务重启后会 "Access denied"。
+// 需要从服务端取 RSA 公钥；只对回环地址放开，否则服务重启后会 "Access denied"。
 const pool = createPool({
     ...CONN,
     charset: "utf8mb4",
@@ -51,7 +54,7 @@ const pool = createPool({
     bigNumberStrings: false,
     enableKeepAlive: true,
     keepAliveInitialDelay: 10000,
-    allowPublicKeyRetrieval: true
+    allowPublicKeyRetrieval: LOOPBACK
 });
 
 const TABLES = ["inbox", "outbox", "meta", "memory", "kv", "image_seen"];
@@ -171,20 +174,57 @@ async function importLegacySqlite() {
     const src = path.join(DATA, "bot.db");
     if (!fs.existsSync(src)) return; // 全新安装没有旧库：什么都不做（也不打标记）
 
-    // WAL 模式下最新数据可能在 -wal 里：三个文件一起拷，再打开副本，避免只读打开触发锁问题
+    // WAL 模式下最新数据可能在 -wal 里。优先用 SQLite 的 Backup API 做**一致性快照**；
+    // 不可用时才回退到"db + -wal + -shm 三文件拷贝"（不是同一时刻的原子快照）。
+    // 拷贝/快照完成后再做 integrity_check，完整性不过就放弃本次导入（下次启动重试）。
     const copy = path.join(DATA, "legacy-sqlite-import.db");
+    for (const suffix of ["", "-wal", "-shm"]) {
+        try {
+            fs.unlinkSync(copy + suffix);
+        } catch {
+            /* 不存在 */
+        }
+    }
+    let snapOk = false;
     try {
-        for (const suffix of ["", "-wal", "-shm"]) {
-            const s = src + suffix;
-            if (fs.existsSync(s)) fs.copyFileSync(s, copy + suffix);
+        const sqlite: any = await import("node:sqlite");
+        if (typeof sqlite.backup === "function") {
+            const srcDb = new DatabaseSync(src, { readOnly: true });
+            try {
+                await sqlite.backup(srcDb, copy);
+                snapOk = true;
+            } finally {
+                srcDb.close();
+            }
         }
     } catch (e) {
-        console.error("[db] 拷贝旧 SQLite 失败（下次启动重试）:", String(e).slice(0, 160));
-        return;
+        console.error("[db] SQLite backup API 失败，回退文件拷贝:", String(e).slice(0, 160));
+    }
+    if (!snapOk) {
+        try {
+            for (const suffix of ["", "-wal", "-shm"]) {
+                const s = src + suffix;
+                if (fs.existsSync(s)) fs.copyFileSync(s, copy + suffix);
+            }
+        } catch (e) {
+            console.error("[db] 拷贝旧 SQLite 失败（下次启动重试）:", String(e).slice(0, 160));
+            return;
+        }
     }
     let ldb: any;
     try {
         ldb = new DatabaseSync(copy);
+        const chk = ldb.prepare("PRAGMA integrity_check").get() as any;
+        const verdict = chk ? String(Object.values(chk)[0]) : "ok";
+        if (verdict.toLowerCase() !== "ok") {
+            console.error("[db] 旧库完整性检查失败，放弃本次导入（下次启动重试）:", verdict.slice(0, 120));
+            try {
+                ldb.close();
+            } catch {
+                /* ignore */
+            }
+            return;
+        }
     } catch (e) {
         console.error("[db] 打开旧 SQLite 失败（下次启动重试）:", String(e).slice(0, 160));
         return;
@@ -273,11 +313,34 @@ async function importLegacySqlite() {
         for (const r of seen) {
             await conn.execute("INSERT INTO image_seen(base,ts) VALUES(?,?) ON DUPLICATE KEY UPDATE ts=VALUES(ts)", [r.base, Number(r.ts || 0)]);
         }
-        await conn.execute("INSERT INTO meta(k,v) VALUES('imported:sqlite-bot-db','1') ON DUPLICATE KEY UPDATE v='1'");
         await conn.commit();
-        console.log(
-            `[db] 已从旧 SQLite 导入：inbox=${inbox.length} outbox=${outbox.length} memory=${memory.length} kv=${kv.length} image_seen=${seen.length}`
-        );
+        // 迁移完成不等于迁移正确：逐表比对行数，全部一致才打标记（GPT 评审建议）。
+        const expected: Record<string, number> = {
+            inbox: inbox.length,
+            outbox: outbox.length,
+            meta: meta.length,
+            memory: memory.length,
+            kv: kv.length,
+            image_seen: seen.length
+        };
+        let allMatch = true;
+        for (const t of Object.keys(expected)) {
+            const [rows2] = await pool.query(`SELECT COUNT(*) c FROM \`${t}\``);
+            const got = Number((rows2 as any[])[0]?.c || 0);
+            if (got !== expected[t]) {
+                allMatch = false;
+                console.error(`[db] 迁移计数不一致 ${t}: sqlite=${expected[t]} mysql=${got}`);
+            }
+        }
+        if (allMatch) {
+            await pool.execute("INSERT INTO meta(k,v) VALUES('imported:sqlite-bot-db','1') ON DUPLICATE KEY UPDATE v='1'");
+            console.log(
+                `[db] 已从旧 SQLite 导入并校验：inbox=${inbox.length} outbox=${outbox.length} memory=${memory.length} kv=${kv.length} image_seen=${seen.length}`
+            );
+        } else {
+            runtime.alert("db-migrate", "warn", "旧 SQLite 导入计数不一致，未打迁移标记，下次启动会重试（重复行忽略）");
+            console.error("[db] 旧库导入未通过校验，下次启动重试");
+        }
     } catch (e) {
         try {
             await conn.rollback();
@@ -741,6 +804,53 @@ export async function dailyStats(sinceTs: number) {
         };
     } catch {
         return { inboxIn: 0, out: 0, failedIn: 0, retryNow: 0, outboxFailed: 0, topTargets: [] as any[] };
+    }
+}
+
+// 启动预检：显式验证连接/建表，而不是等第一条消息才发现 MySQL 不可用。
+export async function preflight(): Promise<boolean> {
+    await ready();
+    await pool.query("SELECT 1");
+    return true;
+}
+
+// —— 降级补录缓冲（GPT 评审建议）——
+// MySQL 不可用时消息仍会处理（聊天不能停），但记录不能彻底丢：
+// 处理完成后把 msgKey+evt 暂存在内存（上限 100 条），数据库恢复后自动补录为 done/failed。
+// 只补审计记录，绝不重放：flush 后是终态，replayStale 的 new/processing 查询不会捡到。
+const missed: Array<{ evt: any; key: string; at: number; status: string }> = [];
+const MAX_MISSED = 100;
+
+export function bufferMissed(evt: any, key: string, status = "done"): boolean {
+    if (missed.length >= MAX_MISSED) {
+        runtime.alert("db-degraded-overflow", "error", `MySQL 不可用且补录缓冲已满(${MAX_MISSED})：新消息不再保留审计记录`);
+        return false;
+    }
+    missed.push({ evt, key, at: Date.now(), status: status === "failed" ? "failed" : "done" });
+    runtime.alert("db-degraded", "warn", `MySQL 不可用：已暂存 ${missed.length} 条消息记录，恢复后自动补录（对话不受影响）`);
+    return true;
+}
+
+export async function flushMissed(): Promise<number> {
+    if (!missed.length) return 0;
+    try {
+        await ready();
+        let n = 0;
+        while (missed.length) {
+            const row = missed[0];
+            await pool.execute(
+                "INSERT IGNORE INTO inbox(msg_key, evt, status, last_error, expires_at, created_at, updated_at) VALUES(?,?,?,?,0,?,?)",
+                [row.key, JSON.stringify(row.evt), row.status, row.status === "failed" ? "degraded-processing-failed" : null, row.at, row.at]
+            );
+            missed.shift();
+            n += 1;
+        }
+        runtime.clearAlert("db-degraded");
+        runtime.clearAlert("db-degraded-overflow");
+        if (n) console.log(`[db] 已补录 ${n} 条降级期间的消息记录`);
+        return n;
+    } catch {
+        return 0;
     }
 }
 

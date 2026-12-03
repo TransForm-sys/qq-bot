@@ -10,7 +10,29 @@ import { backupTo, dailyStats } from "./db.ts";
 const BACKUP_DIR = path.join(ROOT, "data", "backups");
 const REPORT_DIR = path.join(ROOT, "data", "reports");
 const KEEP_BACKUPS = 7;
+// 日志轮转：单文件超过 5MB 就切到 .1（覆盖旧 .1），防止长期运行把磁盘写满（R-78）
+const LOG_FILES = ["bot.jsonl", "alerts.jsonl", "notify-archive.jsonl", "watchdog.log"].map((f) => path.join(ROOT, "data", f));
+const MAX_LOG_BYTES = 5 * 1024 * 1024;
 let lastReportDate = "";
+
+export function rotateLogs() {
+    for (const f of LOG_FILES) {
+        try {
+            if (!fs.existsSync(f)) continue;
+            if (fs.statSync(f).size <= MAX_LOG_BYTES) continue;
+            const old = f + ".1";
+            try {
+                if (fs.existsSync(old)) fs.unlinkSync(old);
+            } catch {
+                /* ignore */
+            }
+            fs.renameSync(f, old);
+            console.log(`[ops] 日志轮转 -> ${path.basename(old)}`);
+        } catch {
+            /* ignore */
+        }
+    }
+}
 
 function todayStr() {
     const d = new Date();
@@ -88,8 +110,10 @@ export async function runReport() {
 export function startOps() {
     setTimeout(() => void runReport(), 20000).unref?.();
     setTimeout(() => void runBackup(), 45000).unref?.();
-    // 每小时检查是否跨天 -> 生成新一天的日报
+    setTimeout(() => rotateLogs(), 60000).unref?.();
+    // 每小时检查是否跨天 -> 生成新一天的日报；顺带做日志轮转
     setInterval(() => {
+        rotateLogs();
         if (todayStr() !== lastReportDate) void runReport();
     }, 3600000).unref?.();
     // 每 24h 备份一次

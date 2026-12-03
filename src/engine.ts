@@ -107,7 +107,7 @@ export function createEngine() {
         const openUrl = evt?.peerUin
             ? `ntqq-notification://externalCommand?subcmd=openExternalWindow;peerUin=${evt.peerUin};chatType=${evt.kind === "group" ? 2 : 1};windowName=MainWindow;scene=aio;`
             : undefined;
-        const sessionKey = evt?.kind === "group" ? `g-${evt.groupName || evt.groupId || ""}` : `p-${evt?.peerUin || ""}`;
+        const sessionKey = evt?.kind === "group" ? `g-${evt.groupId || evt.groupName || ""}` : `p-${evt?.peerUin || ""}`;
         const expiresAt = Date.now() + Number(cfg.reply?.staleAfterMs ?? 300000);
         // P2：整条回复先落 outbox（pending）。发送成功->sent；失败->failed（send-ui 的失败都是"确认没发出"，可安全重发）。
         const obId = await db.addOutboxFull(currentInboxId || null, target, parts.join("\n\n"), expiresAt, openUrl, sessionKey);
@@ -203,7 +203,7 @@ export function createEngine() {
 
         if (!isRetry && cfg.reply.readDelayMs?.[1] > 0) await sleep(rand(cfg.reply.readDelayMs));
 
-        const key = evt.kind === "group" ? `g-${evt.groupName || evt.groupId}` : `p-${evt.peerUin}`;
+        const key = evt.kind === "group" ? `g-${evt.groupId || evt.groupName}` : `p-${evt.peerUin}`;
         let userLine = evt.kind === "group" ? `${evt.senderName || "群友"}: ${evt.text}` : String(evt.text);
         const budget = Number(cfg.models?.historyTokens ?? 3000);
 
@@ -358,6 +358,8 @@ export function createEngine() {
                         if (inboxId) await db.markInbox(inboxId, "failed", String((e as any)?.message || e));
                         throw e;
                     } finally {
+                        // 降级期间（MySQL 不可用）先把这条消息暂存内存，恢复后自动补录审计记录
+                        if (ins.error) db.bufferMissed(evt, key, retrySignal ? "failed" : "done");
                         currentInboxId = 0;
                     }
                 })

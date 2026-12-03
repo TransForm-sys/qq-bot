@@ -14,6 +14,7 @@ import { startGuard } from "./guard.ts";
 import { startOps } from "./ops.ts";
 import { parkIfConfigured } from "./send-ui.ts";
 import { ensureWindowBinding } from "./winfind.ts";
+import * as db from "./db.ts";
 
 // 接收器拿到的是 live 视图：配置热更新后无需重启进程，下一轮 tick 就用新值
 const live = new Proxy({}, { get: (_, key) => store.get()[key] });
@@ -39,6 +40,16 @@ function bootReceiver() {
 const cfg0 = store.load();
 await plugins.loadAll();
 const engine = createEngine();
+
+// 数据库启动预检：MySQL 不可用时尽早暴露（bot 会降级继续跑，恢复后自动补录记录）
+try {
+    await db.preflight();
+    runtime.action("db-preflight", true, db.dbFile);
+    console.log("[bot] MySQL 预检通过");
+} catch (e) {
+    runtime.alert("db-down", "error", `MySQL 启动预检失败：${String(e).slice(0, 160)}（已降级运行，恢复后自动补录）`);
+    console.error("[bot] MySQL 预检失败:", String(e).slice(0, 200));
+}
 
 console.log(`[bot] botUin=${cfg0.botUin || "(未设置)"} groups=${(cfg0.reply.groups || []).join(",") || "(无)"}`);
 console.log(`[bot] 模型默认=${cfg0.models.default || "(未配置)"} 厂商=${cfg0.providers.length} 人设=${cfg0.personaFile}`);
@@ -83,6 +94,8 @@ setTimeout(() => {
 setInterval(() => {
     engine.pumpRetries().catch(() => {});
     engine.pumpOutbox().catch(() => {});
+    // 数据库恢复后把降级期间暂存在内存里的消息记录补录进 inbox
+    db.flushMissed().catch(() => {});
 }, 10000).unref?.();
 
 // P2：进程内统一健康巡检（每 60s）：QQ / 绑定 / 窗口 / 接收器 / 队列。

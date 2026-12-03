@@ -20,6 +20,9 @@ export type InboundRef = {
 };
 
 let last: InboundRef | null = null;
+// 最近一段时间的入站身份（图片归属防误判用）：保留多个会话，而不是只看最后一条。
+const recent: InboundRef[] = [];
+const RECENT_CAP = 40;
 
 export function noteInbound(evt) {
     if (!evt || evt.dir !== "in") return;
@@ -35,12 +38,24 @@ export function noteInbound(evt) {
         senderName: String(evt.senderName || evt.peerName || ""),
         atMe: !!evt.atMe
     };
+    recent.push(last);
+    if (recent.length > RECENT_CAP) recent.shift();
 }
 
 export function lastInbound(maxAgeMs = 180000): InboundRef | null {
     if (!last) return null;
     if (Date.now() - last.at > maxAgeMs) return null;
     return last;
+}
+
+export function recentInbounds(maxAgeMs: number): InboundRef[] {
+    const now = Date.now();
+    return recent.filter((r) => now - r.at <= maxAgeMs);
+}
+
+// 会话身份标签：群用 groupId（稳定），私聊用 peerUin
+export function sessionTag(ref: InboundRef): string {
+    return ref.kind === "group" ? `g:${ref.groupId || ref.groupName}` : `p:${ref.peerUin}`;
 }
 
 // 进程启动时用 bot.jsonl 里的最后一条入站消息预热。

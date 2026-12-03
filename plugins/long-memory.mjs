@@ -12,7 +12,7 @@ export const meta = {
 const MAX_FACTS = 12;
 
 function sessionKey(evt) {
-    return evt.kind === "group" ? `g-${evt.groupName || evt.groupId || ""}` : `p-${evt.peerUin || ""}`;
+    return evt.kind === "group" ? `g-${evt.groupId || evt.groupName || ""}` : `p-${evt.peerUin || ""}`;
 }
 
 const PATTERNS = [

@@ -3279,10 +3279,47 @@ bot 内首次巡检 (session1)  -> guard={"ok":true,"checks":{"qq":8,"botPidAliv
 - 脚本已部署到 VM 并做语法校验（未执行：需要用户在 VM 控制台输入密码）。
   - **2026-12-02 回填**：用户已在 VM 内执行，`AutoAdminLogon=1`；`NoLockScreen=1`、屏保锁已关。
 - 用户反馈：Hyper-V 强制打开**增强会话**时会卡在锁屏。已确认方案：宿主机关闭“允许增强会话模式”，统一用基本会话（Console session 1）。
-- **2026-12-02 新发现：MSA 账户 + PIN 无法自动登录**。实测 `<you>` 为 `PrincipalSource=MicrosoftAccount`；用户提供的 `<pin>` 用真实登录接口（`LogonUser`）在 `<host>` / `.` / `MicrosoftAccount` 三个域全部失败（错误 1326）——它是 6 位 Windows Hello PIN，不是账户密码，`AutoAdminLogon` 只接受真实密码。
+- **2026-12-02 新发现：MSA 账户 + PIN 无法自动登录**。实测该账号为 `PrincipalSource=MicrosoftAccount`；用户提供的 6 位 PIN 用真实登录接口（`LogonUser`）在 `<host>` / `.` / `MicrosoftAccount` 三个域全部失败（错误 1326）——PIN 只是 Windows Hello 凭据，不是账户密码，`AutoAdminLogon` 只接受真实密码。
   - 推荐：设置 → 账户 → 账户信息 → **改用本地账户登录**，设置密码后重跑 `enable-autologon.ps1`（同一用户配置文件，QQ 登录态/通知库/项目数据都不迁移）。
   - 备选：使用 Microsoft 账户密码 + `DefaultDomainName=MicrosoftAccount`；对启用了 2FA/无密码的账户不可靠。
   - `enable-autologon.ps1` 已加 MSA 检测：默认拒绝执行并打印指引，`-Force` 可强制写入。
 - **2026-12-02 回填（26H2）**：VM 为 Windows 11 **26H2（build 26300.9974）**，设置里**已没有“改用本地账户登录”入口**。改为走 MSA 模式：邮箱 `13***@163.com`，用户需先在 account.microsoft.com 重置/确认微软账户密码（PIN 无效）。
   - `enable-autologon.ps1` 已升级：`-Msa` 模式会提示邮箱（自动带出注册表里检测到的地址）和密码，先调用 `LogonUser(email,'MicrosoftAccount',pwd)` 验证，通过才写 `AutoAdminLogon=1 / DefaultUserName=email / DefaultDomainName=MicrosoftAccount`；失败打印 `MSA_LOGON_TEST_FAILED` 不落盘。
 - 待用户配置完成后重启 VM 验证：预期自动登录 → QQ 自动启动 → bot 在 1~2 分钟内上线并恢复收发；结果回填本节。
+
+---
+
+## 47. 2026-12-02 GPT 评审采纳：数据可靠性 / 安全 / 文档同步（v0.4.1）
+
+### 47.1 评审结论核对
+
+- GPT 称 "`package.json` 缺 mysql2、README 仍写 node:sqlite"：**实际已在 1c02895 修复**（`dependencies.mysql2 ^3.26.0`，README 持久化段已写 MySQL）；它看的是旧版本/旧发布。README 里保留 `node:sqlite` 的描述是"只读 QQ 自身的通知库/消息库"，属正确行为，已补充说明避免误读。
+- "128 字 toast 截断"仍然存在——属接收源限制，不是数据库问题，暂无零注入方案。
+
+### 47.2 已采纳并实现
+
+1. **群聊记忆键稳定化**：`g-<groupName>` → `g-<groupId>`（engine/sessionKey、media、long-memory 插件；groupId 缺失时才退化用群名）。注意：历史群记忆/长期事实按群名存储的会失联一次（私聊不受影响；当前群白名单仅测试群）。
+2. **数据库启动预检**：新增 `db.preflight()`，启动即验证连接/建表并告警（不再等第一条消息才发现 MySQL 不可用）；成功记录 `db-preflight` 动作。
+3. **降级补录缓冲**：MySQL 不可用时消息照常回复；处理完成后把 msgKey+evt 暂存内存（上限 100，溢出告警 `db-degraded-overflow`），恢复后 `flushMissed()`（每 10s 泵）自动补录为 done/failed，**只补审计不重放**。
+4. **图片归属防误判**：缩略图通道不再用 `lastInbound(Infinity)` 兜底；90s 歧义窗口内出现多个会话时先等待，超过 ORPHAN_MS 仍歧义则丢弃（宁丢图，不回错人）。
+5. **SQLite 迁移一致性**：优先 `node:sqlite` 的 `backup()` 做一致性快照（失败才回退三文件拷贝），快照后 `PRAGMA integrity_check`；导入后逐表比对行数，**全部一致才写迁移标记**，否则下次启动重试（重复行 IGNORE）。
+6. **数据库安全收敛**：`allowPublicKeyRetrieval` 只对回环地址（127.0.0.1/localhost/::1）开启；远程 MySQL 必须自备 TLS（README 注明）。
+7. **日志轮转**：`ops.rotateLogs()` 单文件超 5MB 切 `.1`（bot.jsonl / alerts.jsonl / notify-archive.jsonl / watchdog.log），启动 60s + 每小时执行（R-78）。
+8. **文档同步**：README 澄清"业务库 MySQL / QQ 库 SQLite"、降级缓冲；OFFLINE-RISKS 的 R-70/R-71/R-78 更新为已实现（含验证状态）。
+9. 版本号 0.3.0 → **0.4.1**。
+
+### 47.3 未采纳/暂缓（写明原因）
+
+- **WebUI 人工核实 UNCERTAIN 入口**：发送审计可查库；WebUI 目前只读展示，改动面大，暂缓。
+- **完整 degraded 状态机 / 内存重放队列**：补录已覆盖审计；故障期间的重试若重放会带来重复回复风险，不做。
+- 记忆压缩摘要、模型质量评估、Agent 工具、多模态任务管理：归入下一阶段（V0.5）。
+- 128 字截断：QQ toast 源头限制。
+
+### 47.4 验证
+
+- 本地：`node:sqlite.backup` 可用（function）；db/engine/media/ops/inbound-context 模块导入通过。
+- **VM 已实测**：
+  - 启动预检：新进程 `/api/state` 出现 `db-preflight: mysql://qqbot@127.0.0.1:3306/qqbot`，alerts=0。
+  - 迁移校验（新建 `qqbot_mig` 测试库跑旧库导入）：`[db] 已从旧 SQLite 导入并校验：inbox=16 outbox=13 memory=55 kv=2 image_seen=2`，`imported=1`，`stats` 一致 → backup API 快照 + integrity_check + 逐表计数校验链路可用。
+  - 降级补录（`qqbot_smoke`）：`bufferMissed` → `flushMissed` 返回 1，查到 `status=done` 的补录行（测试后清理）。
+  - 其余（群聊 groupId 键、图片歧义丢弃、日志轮转）为逻辑改动，随本次代码上线；图片歧义属保护性降级（宁丢不回错人）。

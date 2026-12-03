@@ -9,7 +9,7 @@
 // 代价：缩略图文件名只有 md5，没有 peer 信息。所以用"最近一条入站消息"
 // 推断该回给谁（见 inbound-context.ts）—— 人的习惯就是发完图紧跟着打字。
 import { recentThumbs, isSeen, markSeen } from "./recv-image.ts";
-import { lastInbound } from "./inbound-context.ts";
+import { lastInbound, recentInbounds, sessionTag } from "./inbound-context.ts";
 
 const TICK_MS = 2000;
 const SCAN_WINDOW_MS = 30000; // 只看 30 秒内落盘的文件
@@ -56,10 +56,20 @@ export function startImageWatcher(cfgLive, onEvent) {
                 if (now - row.mtime < GRACE_MS) continue; // 让通知通道先认领（它带配文、更准）
                 if (await isSeen(row.base)) continue;
 
-                // 优先用"最近的会话"；实在没有（比如对方只发图不说话、或者刚重启过很久）
-                // 就退回到最后一条已知入站消息 —— 宁可推测归属，也别把图默默丢掉，
-                // 丢掉的代价是对方问"你能看见吗"而我们回"看不见"。
-                const ref = lastInbound(Number(cfg.imageWatchWindowMs ?? 600000)) || lastInbound(Infinity);
+                // 优先用"最近的会话"；但近期同时活跃多个会话时，归属不可靠。
+                // 宁可丢图，也不能把图片描述发到错误的聊天窗口（GPT 评审建议，见 HANDOFF 47）：
+                // 歧义窗口内存在多个会话 -> 等一会儿；仍歧义（图已超过 ORPHAN_MS）就丢弃。
+                const windowMs = Number(cfg.imageWatchWindowMs ?? 600000);
+                const ref = lastInbound(windowMs);
+                const ambiguousMs = Math.min(windowMs, 90000);
+                const tags = new Set(recentInbounds(ambiguousMs).map(sessionTag));
+                if (ref && tags.size > 1) {
+                    if (now - row.mtime < ORPHAN_MS) continue;
+                    await markSeen(row.base);
+                    console.log(`[img-watch] ${row.name} 同时存在 ${tags.size} 个近期会话，无法确定归属，已丢弃`);
+                    continue;
+                }
+                // 不再用 Infinity 兜底（拿几小时前的会话回图），只认时间窗内的最近一条
                 if (!ref) {
                     if (now - row.mtime < ORPHAN_MS) continue; // 等对方把话说完
                     await markSeen(row.base);
