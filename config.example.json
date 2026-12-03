@@ -79,6 +79,7 @@
     "port": 3306,
     "user": "qqbot",
     "password": "",
-    "database": "qqbot"
+    "database": "qqbot",
+    "restoreDatabase": "qqbot_restore"
   }
 }

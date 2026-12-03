@@ -3367,3 +3367,38 @@ bot 内首次巡检 (session1)  -> guard={"ok":true,"checks":{"qq":8,"botPidAliv
 - 未做：备份"恢复演练"（restore-test 到临时库逐表比对）——已记录为后续；插件 Worker 隔离、128 字截断同前。
 
 > 一句话：**这轮把数据可靠性补齐到"可解释"：死信有终态、重发可续段、媒体任务可恢复、备份可校验且原子、管理面有最低安全门槛。**
+
+---
+
+## 49. 2026-12-03 备份恢复演练（v0.4.3）：备份"存在"不等于"能恢复"
+
+### 49.1 背景
+
+GPT 评审建议：每日 JSON 备份虽然生成成功，但从未真正恢复到数据库验证过。备份文件损坏、缺表、哈希不符时，"文件存在"会给人虚假的安全感。
+
+### 49.2 实现
+
+- 新增 `src/restore.ts`：`runRestoreTest()`
+  1. 取 `data/backups/` 里文件名最新的 `bot-YYYY-MM-DD.json`；
+  2. v2 备份校验 `sha256`（对 `tables` 重新计算比对）；
+  3. 连接临时库 `qqbot_restore`（配置项 `db.restoreDatabase`，由 mysql-setup 创建并授权）；
+  4. 用线上同一份 `SCHEMA_DDL` 重建空表，逐行导入备份；
+  5. 校验：逐表行数一致 + `inbox/outbox/memory/media_jobs` 的 `MAX(id)` 一致；
+  6. 校验通过后 `TRUNCATE` 全部临时表（不在磁盘留聊天数据副本），记录 `runtime.restoreLast` 与动作 `restore-test`；
+  7. 失败路径（无备份/JSON 损坏/SHA 不符/无恢复库/行数不符）全部告警 + 记失败状态。
+- `src/ops.ts`：启动 90s 后一次 + **每 7 天一次**自动演练；日报增加"最近恢复演练"一行。
+- `tools/restore-test.mjs`：手动触发（`node tools\restore-test.mjs`）。
+- `tools/mysql-setup.ps1`：建库语句增加 `qqbot_restore` 及授权；已有安装的补授权 SQL 写进 README。
+
+### 49.3 验证（VM，真实 MySQL）
+
+- **手动演练通过**：`bot-2026-12-03.json`（v2）→ `ok=true, rows=107`，各表计数 `inbox=22 outbox=19 meta=6 memory=55 kv=2 image_seen=3 media_jobs=0`。
+- **失败路径**：复制最新备份并篡改一行（不改 sha256）→ `ok=false, detail=sha256-mismatch`，被正确拒绝（篡改文件已删）。
+- **定时任务**：bot 重启后 90s 自动执行，`/api/state` 的 `restoreLast` = `{ok:true,file:bot-2026-12-03.json,rows:107,...}`，动作 `restore-test:true`，`alerts=0`。
+- 演练后临时库已清空（不保留副本）。
+
+### 49.4 边界
+
+- 需要 `qqbot_restore` 库与授权（mysql-setup 新建会自动建；旧安装按 README 手动执行一次）。
+- 恢复演练只验证"备份可导入且计数一致"，不做**在线切换**（不把线上库替换成备份）；真正的灾难恢复仍是人工操作。
+- 大表时逐行导入较慢；当前数据量（百行级）无感，后续可改批量插入。

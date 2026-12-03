@@ -80,7 +80,7 @@ for ($i = 0; $i -lt 30; $i++) {
 if ($LASTEXITCODE -ne 0) { Say "PING_FAILED"; exit 1 }
 Say "PING_OK"
 
-$sql = "ALTER USER 'root'@'localhost' IDENTIFIED BY '$RootPass'; CREATE DATABASE IF NOT EXISTS $DbName CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci; CREATE USER IF NOT EXISTS '$DbName'@'localhost' IDENTIFIED BY '$UserPass'; CREATE USER IF NOT EXISTS '$DbName'@'127.0.0.1' IDENTIFIED BY '$UserPass'; GRANT ALL PRIVILEGES ON $DbName.* TO '$DbName'@'localhost'; GRANT ALL PRIVILEGES ON $DbName.* TO '$DbName'@'127.0.0.1'; FLUSH PRIVILEGES;"
+$sql = "ALTER USER 'root'@'localhost' IDENTIFIED BY '$RootPass'; CREATE DATABASE IF NOT EXISTS $DbName CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci; CREATE DATABASE IF NOT EXISTS ${DbName}_restore CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci; CREATE USER IF NOT EXISTS '$DbName'@'localhost' IDENTIFIED BY '$UserPass'; CREATE USER IF NOT EXISTS '$DbName'@'127.0.0.1' IDENTIFIED BY '$UserPass'; GRANT ALL PRIVILEGES ON $DbName.* TO '$DbName'@'localhost'; GRANT ALL PRIVILEGES ON $DbName.* TO '$DbName'@'127.0.0.1'; GRANT ALL PRIVILEGES ON ${DbName}_restore.* TO '$DbName'@'localhost'; GRANT ALL PRIVILEGES ON ${DbName}_restore.* TO '$DbName'@'127.0.0.1'; FLUSH PRIVILEGES;"
 & $mysql -u root --skip-password -h 127.0.0.1 -P $Port -e $sql
 if ($LASTEXITCODE -ne 0) { Say "SQL_FAILED"; exit 1 }
 Say "SQL_OK"

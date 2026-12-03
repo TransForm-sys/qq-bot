@@ -66,7 +66,8 @@ export const DEFAULT_CONFIG = {
     // MySQL 业务库（inbox/outbox/meta/memory/kv/image_seen）。
     // 默认连本机 qqbot 库；密码写在 config.json（该文件已被 .gitignore 排除）。
     // 修改后需重启进程生效。
-    db: { host: "127.0.0.1", port: 3306, user: "qqbot", password: "", database: "qqbot" }
+    // 恢复演练用的临时库（由 mysql-setup 创建并授权；备份先导入这里做完整校验）
+    db: { host: "127.0.0.1", port: 3306, user: "qqbot", password: "", database: "qqbot", restoreDatabase: "qqbot_restore" }
 };
 
 const isObj = (v) => v && typeof v === "object" && !Array.isArray(v);

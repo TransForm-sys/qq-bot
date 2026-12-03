@@ -19,7 +19,7 @@
 - **窗口自愈**：改分辨率 / QQ 重启后 PID 变化会让绑定失效——guard 每 60s 只读扫描 QQ 主窗口（session 1），失效时自动重绑 `data/bot-pid.txt`；窗口被意外摆回前台时自动收回（QQ 只有后台/最小化才弹通知）。发送链路遇到绑定失效也会先自动重找一次。所有 UI 脚本使用 **per-monitor v2 DPI 感知**，改分辨率/缩放后点击与截图坐标不会漂
 - **长期记忆**：私聊里明确说过的个人信息 / 偏好记入 MySQL，跨上下文窗口仍记得（内置插件 `long-memory`；群聊不启用，避免多人串事实）
 - **媒体独立队列**：看图 / 读文件在独立队列里做，完成后合成文本回主链——不阻塞其它消息；图片"通知/缩略图"两通道自动去重
-- **运维自愈**：每日逻辑备份业务库（`data/backups/bot-YYYY-MM-DD.json`，留 7 份）+ 每日运行报告（`data/reports/`）；开机自启 / 心跳 / 告警 / WebUI 监控已具备；**心跳看门狗**（计划任务，每 2 分钟）在进程丢失 / 多实例 / 心跳停写 210s 时自动重启，覆盖睡眠唤醒后的假死；日志超 5MB 自动轮转
+- **运维自愈**：每日逻辑备份业务库（`data/backups/bot-YYYY-MM-DD.json`，留 7 份）+ 每日运行报告（`data/reports/`）；**每周恢复演练**（最新备份导入 `qqbot_restore` 临时库，校验 SHA-256 / 逐表行数 / MAX(id) 后清空，失败告警）；开机自启 / 心跳 / 告警 / WebUI 监控已具备；**心跳看门狗**（计划任务，每 2 分钟）在进程丢失 / 多实例 / 心跳停写 210s 时自动重启，覆盖睡眠唤醒后的假死；日志超 5MB 自动轮转
 
 ---
 
@@ -111,10 +111,19 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\mysql-setup.ps1 `
 然后把 `C:\mysql\bin` 加入 PATH（可选），并在 `config.json` 的 `db` 段填入同一组账号密码：
 
 ```json
-"db": { "host": "127.0.0.1", "port": 3306, "user": "qqbot", "password": "<bot密码>", "database": "qqbot" }
+"db": { "host": "127.0.0.1", "port": 3306, "user": "qqbot", "password": "<bot密码>", "database": "qqbot", "restoreDatabase": "qqbot_restore" }
 ```
 
 首次启动会自动建表；如果目录里存在旧的 `data/bot.db`，会先拷贝一份再一次性导入 MySQL（`meta.imported:sqlite-bot-db` 标记防重复）。
+
+恢复演练需要一个临时库（mysql-setup 会自动创建并授权；已有安装请手动执行一次）：
+
+```sql
+CREATE DATABASE IF NOT EXISTS qqbot_restore CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
+GRANT ALL PRIVILEGES ON qqbot_restore.* TO 'qqbot'@'127.0.0.1';
+GRANT ALL PRIVILEGES ON qqbot_restore.* TO 'qqbot'@'localhost';
+FLUSH PRIVILEGES;
+```
 
 ### 2. 配置（推荐直接用 WebUI，不用改文件）
 
@@ -207,7 +216,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\install-autostart.ps1
   "providers": [ { "id": "deepseek", "kind": "openai", "baseURL": "https://api.deepseek.com/v1", "apiKey": "sk-...", "models": ["deepseek-flash"] } ],
   "search": { "enabled": true, "provider": "auto", "maxRounds": 2, "maxCalls": 3 },
   "webui": { "port": 8787, "host": "127.0.0.1", "token": "" },
-  "db": { "host": "127.0.0.1", "port": 3306, "user": "qqbot", "password": "<bot密码>", "database": "qqbot" }
+  "db": { "host": "127.0.0.1", "port": 3306, "user": "qqbot", "password": "<bot密码>", "database": "qqbot", "restoreDatabase": "qqbot_restore" }
 }
 ```
 
@@ -250,7 +259,8 @@ tools/                所有 PowerShell 辅助（必须 ASCII-only，见下）
   open-url.ps1        S26 协议直达（ShellExecute QQ 协议打开会话）
   ui-rect / click / paste / clear / probe / restore / focus-ok …  单动作脚本 + 执行器回退目标
   doctor / recover / watchdog / install-autostart / session-state …  运维
-  mysql-setup.ps1     MySQL 8.x 免安装部署（初始化 / 注册服务 / 建库建用户）
+  mysql-setup.ps1     MySQL 8.x 免安装部署（初始化 / 注册服务 / 建库建用户 / 建恢复演练库）
+  restore-test.mjs    备份恢复演练：最新备份导入 qqbot_restore 校验后清空（每周自动 + 可手动）
   find-qq.ps1         只读扫描 QQ 主窗口（pid/hwnd/几何），窗口自愈用
   heartbeat-watch.ps1 心跳看门狗（计划任务每 2 分钟；进程丢失/假死自动重启）
   enable-autologon.ps1 开启/关闭 Windows 自动登录（专用 VM；密码本地输入）

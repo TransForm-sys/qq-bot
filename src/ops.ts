@@ -6,6 +6,7 @@ import path from "node:path";
 import { ROOT } from "./config.ts";
 import { runtime } from "./runtime.ts";
 import { backupTo, dailyStats } from "./db.ts";
+import { runRestoreTest } from "./restore.ts";
 
 const BACKUP_DIR = path.join(ROOT, "data", "backups");
 const REPORT_DIR = path.join(ROOT, "data", "reports");
@@ -90,6 +91,10 @@ export async function runReport() {
         if (runtime.alerts.length) {
             lines.push(`- 当前告警 ${runtime.alerts.length} 条：` + runtime.alerts.slice(0, 6).map((a) => a.code).join(", "));
         }
+        if (runtime.restoreLast) {
+            const r = runtime.restoreLast;
+            lines.push(`- 最近恢复演练：${r.ok ? "通过" : "失败"}（${r.file || "-"}，${new Date(r.at).toLocaleString()}${r.detail ? "，" + r.detail : ""}）`);
+        }
         lines.push("");
         fs.mkdirSync(REPORT_DIR, { recursive: true });
         const file = path.join(REPORT_DIR, `${date}.md`);
@@ -134,5 +139,8 @@ export function startOps() {
     }, 3600000).unref?.();
     // 每 24h 备份一次
     setInterval(() => void runBackup(), 24 * 3600 * 1000).unref?.();
-    console.log("[ops] 已启动：每日备份（MySQL 逻辑导出，留 7 份）+ 每日运行报告");
+    // 备份恢复演练：启动 90s 后一次（当天备份已生成），之后每 7 天一次
+    setTimeout(() => void runRestoreTest(), 90000).unref?.();
+    setInterval(() => void runRestoreTest(), 7 * 24 * 3600 * 1000).unref?.();
+    console.log("[ops] 已启动：每日备份（MySQL 逻辑导出，留 7 份）+ 每周恢复演练 + 每日运行报告");
 }

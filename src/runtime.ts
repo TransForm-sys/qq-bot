@@ -68,6 +68,8 @@ export const runtime = {
     // 第四阶段运维：每日运行报告（最近一次生成）与最近备份信息
     report: null,
     lastBackup: null,
+    // 备份恢复演练：最近一次结果（文件、是否成功、明细）
+    restoreLast: null,
 
     event(evt) {
         this.counters.in += 1;
@@ -186,6 +188,7 @@ export function snapshot() {
         guard: runtime.guard,
         report: runtime.report,
         lastBackup: runtime.lastBackup,
+        restoreLast: runtime.restoreLast,
         pidScan: { ...runtime.pidScan },
         actions: runtime.actions,
         alerts: runtime.alerts

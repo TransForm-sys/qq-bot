@@ -38,6 +38,9 @@ function dbCfg() {
 }
 const CONN = dbCfg();
 export const dbFile = `mysql://${CONN.user}@${CONN.host}:${CONN.port}/${CONN.database}`;
+export function getDbConfig() {
+    return { ...CONN };
+}
 // 回环连接才允许明文取 RSA 公钥；远程库必须自己配 TLS（allowPublicKeyRetrieval 只在
 // caching_sha2 首次认证时需要，明文下等于把密码交换暴露给中间人）。
 const LOOPBACK = ["127.0.0.1", "localhost", "::1"].includes(CONN.host);
@@ -128,7 +131,9 @@ const DDL = [
       updated_at BIGINT NOT NULL,
       INDEX idx_media_status (status, id)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`
-];
+]; // DDL 结束（恢复演练复用同一份建表语句）
+
+export const SCHEMA_DDL = DDL;
 
 // 初始化只跑一次；失败则下次调用重试（MySQL 晚于进程启动也没关系）
 let readyPromise: Promise<void> | null = null;
