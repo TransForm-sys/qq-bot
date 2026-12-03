@@ -1590,7 +1590,8 @@ async function boot() {
 }
 
 function connectStream() {
-  const es = new EventSource("/api/stream");
+  const tk = localStorage.getItem("wb_token");
+  const es = new EventSource("/api/stream" + (tk ? "?token=" + encodeURIComponent(tk) : ""));
   es.onmessage = (ev) => {
     let msg;
     try {

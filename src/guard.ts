@@ -68,7 +68,8 @@ export function startGuard(opts: { restartReceiver?: () => Promise<any> | any } 
         const queue = {
             inboxRetry: sumStatus(q.inbox, "retry"),
             inboxFailed: sumStatus(q.inbox, "failed"),
-            outboxFailed: sumStatus(q.outbox, "failed")
+            outboxFailed: sumStatus(q.outbox, "failed"),
+            outboxDead: sumStatus(q.outbox, "dead")
         };
         const checks = {
             qq: g?.qq ?? -1,
@@ -165,6 +166,12 @@ export function startGuard(opts: { restartReceiver?: () => Promise<any> | any } 
             runtime.alert("guard-queue", "warn", `队列有失败项：inboxFailed=${queue.inboxFailed} outboxFailed=${queue.outboxFailed}（会自动重试，过期即终态）`);
         } else if (runtime.hasAlert("guard-queue")) {
             runtime.clearAlert("guard-queue");
+        }
+        // 死信：永久失败、不再自动重试，需要人工看一眼（通常在 WebUI/DB 清理或补发）
+        if (queue.outboxDead > 0) {
+            runtime.alert("guard-deadletter", "warn", `有 ${queue.outboxDead} 条死信（永久失败，不再自动重试），建议人工核查`);
+        } else if (runtime.hasAlert("guard-deadletter")) {
+            runtime.clearAlert("guard-deadletter");
         }
 
         runtime.guard = { at: Date.now(), ok, checks };

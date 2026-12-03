@@ -3325,3 +3325,45 @@ bot 内首次巡检 (session1)  -> guard={"ok":true,"checks":{"qq":8,"botPidAliv
   - 迁移校验（新建 `qqbot_mig` 测试库跑旧库导入）：`[db] 已从旧 SQLite 导入并校验：inbox=16 outbox=13 memory=55 kv=2 image_seen=2`，`imported=1`，`stats` 一致 → backup API 快照 + integrity_check + 逐表计数校验链路可用。
   - 降级补录（`qqbot_smoke`）：`bufferMissed` → `flushMissed` 返回 1，查到 `status=done` 的补录行（测试后清理）。
   - 其余（群聊 groupId 键、图片歧义丢弃、日志轮转）为逻辑改动，随本次代码上线；图片歧义属保护性降级（宁丢不回错人）。
+
+---
+
+## 48. 2026-12-03 第二轮 GPT 评审采纳（v0.4.2）：死信、分段重发、媒体持久化、WebUI 鉴权、备份一致性
+
+### 48.1 P0：Outbox 无限重试（真 bug，已修）
+
+旧逻辑：`rescheduleOrExpireOutbox` 超过重试上限时只把 `status` 改成 `failed`，**没清 `next_attempt_at`**；而 `dueOutbox` 查询 `status IN ('pending','failed') AND next_attempt_at<=now` → 这条"终态"消息每 10s 被重新选中、再次发送、再次失败，永不停止。`markOutboxFailed`（empty 等）同样无终态。
+
+修复：
+- 新增 `dead` 死信终态：达到上限 / 无效目标 / 空文本 → `status='dead', next_attempt_at=0`，`dueOutbox` 永不选中；启动时一次性把 `failed AND attempts>=5` 迁到 `dead`。
+- `markOutboxFailed` 改为"可重试失败"：15s 后再到期，避免立刻空转。
+- **分段发送可恢复**：outbox 新增 `parts_json` + `sent_parts`；`deliver` 每发完一段更新进度，失败转给 `pumpOutbox` 从断点续发剩余段——不会把已发过的第一段再发一遍。
+- `guard` 新增 `guard-deadletter` 告警；`dailyStats`/日报新增死信数。
+
+### 48.2 P1：媒体任务持久化 / WebUI 鉴权 / 备份一致性
+
+- **media_jobs 表**：`msg_key UNIQUE + evt JSON + media_type + status + attempts`。`enqueueImage/enqueueFile` 先落库再处理，完成标 done；启动时 `replayPendingMedia()` 恢复 pending/processing 任务（崩溃不再出现"inbox 已 done 但图片丢了"；合成事件 msgId 不变，inbox 去重保证不重复回复）。
+- **内存泄漏清理**：`queuedMsg` 用后即删；`seenBase` 从 Set 改容量 500 的 Map（LRU 淘汰）；`handledAt` 1h TTL + 上限 200；文件认领 `claimedFiles` 10min TTL。
+- **WebUI 鉴权**：监听非回环地址时强制 `token ≥16 位`，否则拒绝启动并告警；token 比较改 `crypto.timingSafeEqual`；管理 API 只认 `x-token` 头，query token 仅用于 `/api/stream`（EventSource 不能带头）；SSE 每 25s 心跳、连接上限 20；前端 EventSource 补 token。
+- **备份一致性**：单连接 `START TRANSACTION WITH CONSISTENT SNAPSHOT` 导出全部表（含 media_jobs），先写 `.tmp` → 校验可解析 + SHA-256 → 原子替换正式文件；`runBackup` 不再预删旧备份（失败不会毁掉当天有效备份）。payload version=2。
+
+### 48.3 P2：媒体归属与运维杂项
+
+- 图片扫描窗口 30s → **90s**（必须大于 ORPHAN_MS=45s，否则等待歧义时文件先被移出扫描范围）。
+- 文件归属：`claimedFiles` 防重复读取；按文件名精确匹配优先；多个候选且最近两个落盘差 <3s 视为歧义，不读内容直接按文字处理（不猜）。
+- 群白名单改为**精确匹配群名或群号**，移除 `name.includes(g)` 短名误命中；`*` 仍然全放行。
+- **单实例锁** `data/bot.lock`：第二个进程启动直接退出（计划任务之外的 `npm run bot` 也兜住）；按 PID 判活，崩溃残留锁自动接管。
+- 插件 `setup()` 加 10s 超时（卡死不再拖死启动）；同步死循环（R-74）仍需 Worker 隔离，暂缓。
+- 磁盘预警：`ops.checkDisk()` 可用空间 <2GB 告警 `disk-low`（每小时 + 启动 60s）。
+
+### 48.4 验证（VM，qqbot_smoke 真实 MySQL）
+
+- 分段：`parts=2 sentParts=1`，dueOutbox 能从断点续发；
+- 退避：失败后 `due_now=false / due_16s=true`；
+- 死信：attempts=5 再失败 → `status=dead, next_attempt_at=0`，`dueOutbox(now+1h)` **不再包含**；
+- 媒体：`addMediaJob` 第二次 `inserted=false`；pending → done 后不再出现；
+- 备份：`ok=true, version=2, sha256 64 位, tables=7`（含 media_jobs）；
+- 线上：重启后 PID 12952、alerts=0、窗口 minimized、`db-preflight` 正常。
+- 未做：备份"恢复演练"（restore-test 到临时库逐表比对）——已记录为后续；插件 Worker 隔离、128 字截断同前。
+
+> 一句话：**这轮把数据可靠性补齐到"可解释"：死信有终态、重发可续段、媒体任务可恢复、备份可校验且原子、管理面有最低安全门槛。**

@@ -124,7 +124,13 @@ class PluginManager {
                 chat: (messages, opts) => llmChat(store.get(), messages, opts),
                 dir: ROOT
             };
-            const hooks = (typeof mod.setup === "function" ? await mod.setup(ctx) : mod.hooks) || {};
+            // setup 卡死会让整个 bot 起不来：加 10s 超时（GPT 评审建议）
+            const setupP = typeof mod.setup === "function" ? Promise.resolve().then(() => mod.setup(ctx)) : Promise.resolve(mod.hooks);
+            const hooks =
+                (await Promise.race([
+                    setupP,
+                    new Promise((_, rej) => setTimeout(() => rej(new Error("plugin setup timeout (10s)")), 10000).unref?.())
+                ])) || {};
             const meta = mod.meta || {};
             const entry = {
                 name,

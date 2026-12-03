@@ -12,7 +12,7 @@ import { recentThumbs, isSeen, markSeen } from "./recv-image.ts";
 import { lastInbound, recentInbounds, sessionTag } from "./inbound-context.ts";
 
 const TICK_MS = 2000;
-const SCAN_WINDOW_MS = 30000; // 只看 30 秒内落盘的文件
+const SCAN_WINDOW_MS = 90000; // 只看 90 秒内落盘的文件（必须大于 ORPHAN_MS，否则 45s 等不到候选就被移出扫描）
 const BOOT_GRACE_MS = 120000; // 启动时补看最近 2 分钟的图（重启不丢刚发的图）
 const MIN_BYTES = 12 * 1024; // 太小的多半是表情/贴纸缩略，忽略
 const SETTLE_MS = 500; // 等 QQ 把文件写完

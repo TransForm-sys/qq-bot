@@ -68,8 +68,11 @@ export function createEngine() {
         if (evt.kind === "private") return cfg.reply.private ? "" : "private-off";
         if (evt.kind === "group") {
             const groups = cfg.reply.groups || [];
-            const name = String(evt.groupName || evt.groupId || "");
-            const hit = groups.includes("*") || groups.some((g) => g && (g === name || name.includes(g)));
+            const name = String(evt.groupName || "");
+            const gid = String(evt.groupId || "");
+            // 只做精确匹配：群名或群号（数字）都可以；不再用 name.includes(g) ——
+            // 短群名会意外命中长群名，把不该回的群放进来（GPT 评审建议）。
+            const hit = groups.includes("*") || groups.some((g) => g && (String(g) === gid || String(g) === name));
             if (!hit) return "group-not-allowed";
             if (evt.atMe) return "";
             const bn = cfg.botName;
@@ -109,18 +112,21 @@ export function createEngine() {
             : undefined;
         const sessionKey = evt?.kind === "group" ? `g-${evt.groupId || evt.groupName || ""}` : `p-${evt?.peerUin || ""}`;
         const expiresAt = Date.now() + Number(cfg.reply?.staleAfterMs ?? 300000);
-        // P2：整条回复先落 outbox（pending）。发送成功->sent；失败->failed（send-ui 的失败都是"确认没发出"，可安全重发）。
-        const obId = await db.addOutboxFull(currentInboxId || null, target, parts.join("\n\n"), expiresAt, openUrl, sessionKey);
+        // P2：整条回复先落 outbox（pending，含分段进度 parts_json/sent_parts）。
+        // 发送成功->sent；失败->failed（send-ui 的失败都是"确认没发出"，可安全重发剩余段，不重复已发段）。
+        const obId = await db.addOutboxFull(currentInboxId || null, target, parts.join("\n\n"), expiresAt, openUrl, sessionKey, parts);
         try {
             for (let i = 0; i < parts.length; i++) {
                 await typingDelay(parts[i], cfg);
                 if (i === 0) await db.markOutboxSending(obId);
                 await send(target, parts[i], { openUrl });
+                await db.markOutboxProgress(obId, i + 1);
                 if (i < parts.length - 1) await sleep(320 + Math.random() * 380);
             }
             await db.markOutboxSent(obId);
         } catch (e) {
-            await db.markOutboxFailed(obId, String((e as any)?.message || e));
+            // 不直接终态：保留已发段数，交给 pumpOutbox 退避重发剩余分段
+            await db.rescheduleOrExpireOutbox(obId, String((e as any)?.message || e));
             throw e;
         }
         return parts;
@@ -430,13 +436,24 @@ export function createEngine() {
         pumpOutbox() {
             const job = chain.then(async () => {
                 for (const r of await db.dueOutbox(Date.now(), 10)) {
-                    if (!r.target || !r.text) {
-                        await db.markOutboxFailed(r.id, "empty");
+                    const parts = r.parts && r.parts.length ? r.parts : r.text ? [r.text] : [];
+                    if (!r.target || !parts.length) {
+                        await db.markOutboxDead(r.id, "empty");
+                        continue;
+                    }
+                    // 从上次成功的段继续发（崩溃/失败重发不会重复前面的段）
+                    const start = Math.max(0, Math.min(Number(r.sentParts || 0), parts.length));
+                    if (start >= parts.length) {
+                        await db.markOutboxSent(r.id);
                         continue;
                     }
                     await db.markOutboxSending(r.id);
                     try {
-                        await send(r.target, r.text, { openUrl: r.openUrl });
+                        for (let i = start; i < parts.length; i++) {
+                            await send(r.target, parts[i], { openUrl: r.openUrl });
+                            await db.markOutboxProgress(r.id, i + 1);
+                            if (i < parts.length - 1) await sleep(320 + Math.random() * 380);
+                        }
                         await db.markOutboxSent(r.id);
                         try {
                             if (r.sessionKey) {

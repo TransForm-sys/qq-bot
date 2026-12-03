@@ -49,11 +49,7 @@ export async function runBackup() {
         fs.mkdirSync(BACKUP_DIR, { recursive: true });
         const name = `bot-${todayStr()}.json`;
         const file = path.join(BACKUP_DIR, name);
-        try {
-            if (fs.existsSync(file)) fs.unlinkSync(file);
-        } catch {
-            /* ignore */
-        }
+        // backupTo 内部先写 .tmp 并校验，成功后原子替换；这里不预先删除旧文件
         if (!(await backupTo(file))) throw new Error("MySQL 逻辑备份失败");
         try {
             const files = fs.readdirSync(BACKUP_DIR).filter((f) => /^bot-\d{4}-\d{2}-\d{2}\.json$/.test(f)).sort();
@@ -84,7 +80,7 @@ export async function runReport() {
         lines.push("");
         lines.push(`- 进程 PID ${process.pid}，已运行 ${mins} 分钟`);
         lines.push(`- 今日收到 ${s.inboxIn} 条，成功回复 ${s.out} 条`);
-        lines.push(`- 队列：待重试 ${s.retryNow}，失败 inbox=${s.failedIn} outbox=${s.outboxFailed}`);
+        lines.push(`- 队列：待重试 ${s.retryNow}，失败 inbox=${s.failedIn} outbox=${s.outboxFailed}，死信=${s.outboxDead}`);
         lines.push(`- 累计：in=${runtime.counters.in} out=${runtime.counters.out} skip=${runtime.counters.skipped} err=${runtime.counters.errors}`);
         if (runtime.lastBackup) lines.push(`- 最近备份：${path.basename(runtime.lastBackup.file)}（${Math.round(runtime.lastBackup.size / 1024)}KB）`);
         if (s.topTargets.length) {
@@ -107,13 +103,33 @@ export async function runReport() {
     }
 }
 
+// 磁盘空间预警（R-77）：可用空间过低会让备份/日志/数据库写失败
+function checkDisk() {
+    try {
+        const st: any = (fs as any).statfsSync ? (fs as any).statfsSync(ROOT) : null;
+        if (!st) return;
+        const free = Number(st.bavail) * Number(st.bsize);
+        if (free < 2 * 1024 * 1024 * 1024) {
+            runtime.alert("disk-low", "warn", `磁盘可用空间仅 ${(free / 1073741824).toFixed(1)}GB，请及时清理（R-77）`);
+        } else if (runtime.hasAlert("disk-low")) {
+            runtime.clearAlert("disk-low");
+        }
+    } catch {
+        /* ignore */
+    }
+}
+
 export function startOps() {
     setTimeout(() => void runReport(), 20000).unref?.();
     setTimeout(() => void runBackup(), 45000).unref?.();
-    setTimeout(() => rotateLogs(), 60000).unref?.();
-    // 每小时检查是否跨天 -> 生成新一天的日报；顺带做日志轮转
+    setTimeout(() => {
+        rotateLogs();
+        checkDisk();
+    }, 60000).unref?.();
+    // 每小时检查是否跨天 -> 生成新一天的日报；顺带做日志轮转和磁盘检查
     setInterval(() => {
         rotateLogs();
+        checkDisk();
         if (todayStr() !== lastReportDate) void runReport();
     }, 3600000).unref?.();
     // 每 24h 备份一次

@@ -16,6 +16,7 @@
 //   * 连接参数来自 config.json 的 db 段；改完需重启进程生效。
 import fs from "node:fs";
 import path from "node:path";
+import crypto from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { createPool } from "mysql2/promise";
 import { ROOT, store } from "./config.ts";
@@ -57,7 +58,7 @@ const pool = createPool({
     allowPublicKeyRetrieval: LOOPBACK
 });
 
-const TABLES = ["inbox", "outbox", "meta", "memory", "kv", "image_seen"];
+const TABLES = ["inbox", "outbox", "meta", "memory", "kv", "image_seen", "media_jobs"];
 
 // —— 建表（utf8mb4；字符串主键留 191 兼容索引长度）——
 const DDL = [
@@ -79,6 +80,8 @@ const DDL = [
       inbox_id BIGINT NULL,
       target VARCHAR(255) NULL,
       text MEDIUMTEXT NULL,
+      parts_json MEDIUMTEXT NULL,
+      sent_parts INT NOT NULL DEFAULT 0,
       status VARCHAR(16) NOT NULL DEFAULT 'pending',
       error TEXT NULL,
       attempts INT NOT NULL DEFAULT 0,
@@ -112,6 +115,18 @@ const DDL = [
     `CREATE TABLE IF NOT EXISTS image_seen (
       base VARCHAR(64) NOT NULL PRIMARY KEY,
       ts BIGINT NOT NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+    `CREATE TABLE IF NOT EXISTS media_jobs (
+      id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+      msg_key VARCHAR(191) NOT NULL UNIQUE,
+      evt LONGTEXT NOT NULL,
+      media_type VARCHAR(16) NOT NULL,
+      status VARCHAR(16) NOT NULL DEFAULT 'pending',
+      attempts INT NOT NULL DEFAULT 0,
+      last_error TEXT NULL,
+      created_at BIGINT NOT NULL,
+      updated_at BIGINT NOT NULL,
+      INDEX idx_media_status (status, id)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`
 ];
 
@@ -130,11 +145,26 @@ function ready() {
 async function init() {
     await pool.query("SELECT 1");
     for (const ddl of DDL) await pool.query(ddl);
+    // 老库补列（MySQL 重复列错误码 ER_DUP_FIELDNAME=1060，忽略）
+    for (const ddl of [
+        "ALTER TABLE outbox ADD COLUMN parts_json MEDIUMTEXT NULL",
+        "ALTER TABLE outbox ADD COLUMN sent_parts INT NOT NULL DEFAULT 0"
+    ]) {
+        try {
+            await pool.query(ddl);
+        } catch (e: any) {
+            if (e?.code !== "ER_DUP_FIELDNAME") console.error("[db] ALTER 失败:", String(e).slice(0, 120));
+        }
+    }
 
     // 启动自愈：上次处理到一半（processing）的重新排队；发送中（sending）标记 uncertain，
     // 不去盲目重发（可能已发出，避免重复；宁可极少数丢一条，也不重复刷屏）。
     await pool.execute("UPDATE inbox SET status='new', updated_at=? WHERE status='processing'", [Date.now()]);
     await pool.execute("UPDATE outbox SET status='uncertain', error='crashed-in-send' WHERE status='sending'");
+    // 达到重试上限的 failed 是死信：转 dead，dueOutbox 不再自动重试（旧版本会无限重试）
+    await pool.execute("UPDATE outbox SET status='dead', next_attempt_at=0 WHERE status='failed' AND attempts >= 5");
+    // 媒体任务：上次处理到一半的重新排队
+    await pool.execute("UPDATE media_jobs SET status='pending', updated_at=? WHERE status='processing'", [Date.now()]);
 
     await importLegacySqlite();
     await migrateJson();
@@ -487,13 +517,23 @@ export async function addOutboxFull(
     text: string,
     expiresAt: number,
     openUrl?: string,
-    sessionKey?: string
+    sessionKey?: string,
+    parts?: string[]
 ): Promise<number> {
     try {
         await ready();
         const [info] = await pool.execute(
-            "INSERT INTO outbox(inbox_id, target, text, status, open_url, session_key, expires_at, created_at) VALUES(?,?,?, 'pending', ?,?,?, ?)",
-            [inboxId, String(target || ""), String(text || ""), openUrl || null, sessionKey || null, expiresAt || 0, Date.now()]
+            "INSERT INTO outbox(inbox_id, target, text, parts_json, status, open_url, session_key, expires_at, created_at) VALUES(?,?,?,?, 'pending', ?,?,?, ?)",
+            [
+                inboxId,
+                String(target || ""),
+                String(text || ""),
+                parts && parts.length ? JSON.stringify(parts) : null,
+                openUrl || null,
+                sessionKey || null,
+                expiresAt || 0,
+                Date.now()
+            ]
         );
         return Number((info as any).insertId || 0);
     } catch {
@@ -525,7 +565,37 @@ export async function markOutboxFailed(id: number, error = "") {
     if (!id) return;
     try {
         await ready();
-        await pool.execute("UPDATE outbox SET status='failed', error=? WHERE id=?", [error ? String(error).slice(0, 300) : null, id]);
+        // 可重试失败：安排 15s 后再试，避免 dueOutbox 立刻重复选中（旧逻辑会每 10s 空转）
+        await pool.execute("UPDATE outbox SET status='failed', next_attempt_at=?, error=? WHERE id=?", [
+            Date.now() + 15000,
+            error ? String(error).slice(0, 300) : null,
+            id
+        ]);
+    } catch {
+        /* ignore */
+    }
+}
+
+// 分段发送进度：已成功发出的段数（崩溃/失败重发时从这里续发，不重复前面的段）
+export async function markOutboxProgress(id: number, sentParts: number) {
+    if (!id) return;
+    try {
+        await ready();
+        await pool.execute("UPDATE outbox SET sent_parts=? WHERE id=?", [Math.max(0, Number(sentParts) || 0), id]);
+    } catch {
+        /* ignore */
+    }
+}
+
+// 死信：永久失败，不再自动重试（需要人工处理；dueOutbox 只查 pending/failed）
+export async function markOutboxDead(id: number, error = "") {
+    if (!id) return;
+    try {
+        await ready();
+        await pool.execute("UPDATE outbox SET status='dead', next_attempt_at=0, error=? WHERE id=?", [
+            error ? String(error).slice(0, 300) : null,
+            id
+        ]);
     } catch {
         /* ignore */
     }
@@ -545,7 +615,12 @@ export async function rescheduleOrExpireOutbox(id: number, err: string) {
         }
         const attempts = Number(row.attempts || 0) + 1;
         if (attempts > MAX_ATTEMPTS) {
-            await pool.execute("UPDATE outbox SET status='failed', error=? WHERE id=?", [err ? String(err).slice(0, 300) : null, id]);
+            // 死信终态：必须同时清掉 next_attempt_at，否则 dueOutbox 会无限重试（旧版本的 bug）
+            await pool.execute("UPDATE outbox SET status='dead', attempts=?, next_attempt_at=0, error=? WHERE id=?", [
+                attempts,
+                err ? String(err).slice(0, 300) : null,
+                id
+            ]);
             return;
         }
         const delay = BACKOFF_MS[Math.min(attempts - 1, BACKOFF_MS.length - 1)];
@@ -565,18 +640,30 @@ export async function dueOutbox(now: number, limit = 10) {
     try {
         await ready();
         const [rows] = await pool.execute(
-            "SELECT id, inbox_id, target, text, open_url, session_key, expires_at FROM outbox WHERE status IN ('pending','failed') AND next_attempt_at<=? AND (expires_at=0 OR expires_at>?) ORDER BY id LIMIT ?",
+            "SELECT id, inbox_id, target, text, parts_json, sent_parts, open_url, session_key, expires_at FROM outbox WHERE status IN ('pending','failed') AND next_attempt_at<=? AND (expires_at=0 OR expires_at>?) ORDER BY id LIMIT ?",
             [now, now, limit]
         );
-        return (rows as any[]).map((r) => ({
-            id: Number(r.id),
-            inboxId: r.inbox_id == null ? null : Number(r.inbox_id),
-            target: String(r.target || ""),
-            text: String(r.text || ""),
-            openUrl: r.open_url || undefined,
-            sessionKey: String(r.session_key || ""),
-            expiresAt: Number(r.expires_at || 0)
-        }));
+        return (rows as any[]).map((r) => {
+            let parts: string[] = [];
+            try {
+                const j = r.parts_json ? JSON.parse(r.parts_json) : null;
+                if (Array.isArray(j)) parts = j.map((x: any) => String(x));
+            } catch {
+                /* 坏 JSON 时退回整段文本 */
+            }
+            if (!parts.length && r.text) parts = [String(r.text)];
+            return {
+                id: Number(r.id),
+                inboxId: r.inbox_id == null ? null : Number(r.inbox_id),
+                target: String(r.target || ""),
+                text: String(r.text || ""),
+                parts,
+                sentParts: Number(r.sent_parts || 0),
+                openUrl: r.open_url || undefined,
+                sessionKey: String(r.session_key || ""),
+                expiresAt: Number(r.expires_at || 0)
+            };
+        });
     } catch (e) {
         console.error("[db] dueOutbox failed:", String(e).slice(0, 200));
         return [];
@@ -790,6 +877,7 @@ export async function dailyStats(sinceTs: number) {
         const failedIn = await count("SELECT COUNT(*) c FROM inbox WHERE status='failed' AND updated_at>=?", [sinceTs]);
         const retryNow = await count("SELECT COUNT(*) c FROM inbox WHERE status='retry'", []);
         const outboxFailed = await count("SELECT COUNT(*) c FROM outbox WHERE status='failed'", []);
+        const outboxDead = await count("SELECT COUNT(*) c FROM outbox WHERE status='dead'", []);
         const [topRows] = await pool.execute(
             "SELECT COALESCE(target,'') t, COUNT(*) c FROM outbox WHERE status='sent' AND sent_at>=? GROUP BY target ORDER BY c DESC LIMIT 5",
             [sinceTs]
@@ -800,10 +888,11 @@ export async function dailyStats(sinceTs: number) {
             failedIn,
             retryNow,
             outboxFailed,
+            outboxDead,
             topTargets: (topRows as any[]).map((x) => ({ target: String(x.t), c: Number(x.c) }))
         };
     } catch {
-        return { inboxIn: 0, out: 0, failedIn: 0, retryNow: 0, outboxFailed: 0, topTargets: [] as any[] };
+        return { inboxIn: 0, out: 0, failedIn: 0, retryNow: 0, outboxFailed: 0, outboxDead: 0, topTargets: [] as any[] };
     }
 }
 
@@ -854,21 +943,111 @@ export async function flushMissed(): Promise<number> {
     }
 }
 
-// 每日逻辑备份：把六张表导出成一个 JSON 文件（数据量很小；恢复时按表 INSERT 回去）。
-// 迁移前是 VACUUM INTO 的单文件快照；MySQL 没有等价物，mysqldump 又依赖外部程序，故用逻辑导出。
-export async function backupTo(file: string): Promise<boolean> {
+// —— media_jobs：图片/文件任务的持久化队列（崩溃后可恢复，GPT 评审建议）——
+export async function addMediaJob(evt: any, msgKey: string, mediaType: string): Promise<{ inserted: boolean; id: number; error?: boolean }> {
     try {
         await ready();
-        const payload: any = { version: 1, at: Date.now(), database: dbFile, tables: {} };
-        for (const t of TABLES) {
-            const [rows] = await pool.query(`SELECT * FROM \`${t}\``);
-            payload.tables[t] = rows;
+        const now = Date.now();
+        const [info] = await pool.execute(
+            "INSERT IGNORE INTO media_jobs(msg_key, evt, media_type, status, created_at, updated_at) VALUES(?,?,?, 'pending', ?, ?)",
+            [msgKey, JSON.stringify(evt), mediaType === "file" ? "file" : "image", now, now]
+        );
+        const changes = Number((info as any).affectedRows || 0);
+        let id = 0;
+        if (changes > 0) id = Number((info as any).insertId || 0);
+        else {
+            const [rows] = await pool.execute("SELECT id FROM media_jobs WHERE msg_key=?", [msgKey]);
+            id = Number((rows as any[])[0]?.id || 0);
         }
+        return { inserted: changes > 0, id };
+    } catch (e) {
+        console.error("[db] addMediaJob failed:", String(e).slice(0, 160));
+        return { inserted: false, id: 0, error: true };
+    }
+}
+
+export async function markMediaJob(id: number, status: string, error = "") {
+    if (!id) return;
+    try {
+        await ready();
+        await pool.execute("UPDATE media_jobs SET status=?, last_error=?, updated_at=? WHERE id=?", [
+            status,
+            error ? String(error).slice(0, 300) : null,
+            Date.now(),
+            id
+        ]);
+    } catch {
+        /* ignore */
+    }
+}
+
+export async function pendingMediaJobs(limit = 20): Promise<Array<{ id: number; evt: any; mediaType: string }>> {
+    try {
+        await ready();
+        const [rows] = await pool.execute(
+            "SELECT id, evt, media_type FROM media_jobs WHERE status IN ('pending','processing') ORDER BY id LIMIT ?",
+            [limit]
+        );
+        const out: Array<{ id: number; evt: any; mediaType: string }> = [];
+        for (const r of rows as any[]) {
+            try {
+                out.push({ id: Number(r.id), evt: JSON.parse(r.evt), mediaType: String(r.media_type || "image") });
+            } catch {
+                /* 损坏的任务直接跳过（保持原状态，人工处理） */
+            }
+        }
+        return out;
+    } catch {
+        return [];
+    }
+}
+
+// 每日逻辑备份：把各表导出成一个 JSON 文件（数据量很小；恢复时按表 INSERT 回去）。
+// 一致性：单个连接 + InnoDB 一致性快照事务，避免各表来自不同时间点。
+// 原子性：先写 .tmp，校验可解析且 SHA-256 一致，再替换正式文件（中途失败不毁旧备份）。
+export async function backupTo(file: string): Promise<boolean> {
+    const tmp = file + ".tmp";
+    let conn: any = null;
+    try {
+        await ready();
+        conn = await pool.getConnection();
+        await conn.query("START TRANSACTION WITH CONSISTENT SNAPSHOT");
+        const tables: any = {};
+        for (const t of TABLES) {
+            const [rows] = await conn.query(`SELECT * FROM \`${t}\``);
+            tables[t] = rows;
+        }
+        await conn.commit();
+
+        const body = JSON.stringify(tables);
+        const hash = crypto.createHash("sha256").update(body).digest("hex");
+        const payload = { version: 2, at: Date.now(), database: dbFile, sha256: hash, tables };
         fs.mkdirSync(path.dirname(file), { recursive: true });
-        fs.writeFileSync(file, JSON.stringify(payload), "utf8");
+        fs.writeFileSync(tmp, JSON.stringify(payload), "utf8");
+
+        const back = JSON.parse(fs.readFileSync(tmp, "utf8"));
+        const h2 = crypto.createHash("sha256").update(JSON.stringify(back.tables)).digest("hex");
+        if (h2 !== hash) throw new Error("backup sha256 mismatch");
+        try {
+            fs.unlinkSync(file);
+        } catch {
+            /* 无旧文件 */
+        }
+        fs.renameSync(tmp, file);
         return true;
     } catch (e) {
-        console.error("[db] backup failed:", String(e).slice(0, 120));
+        console.error("[db] backup failed:", String(e).slice(0, 160));
+        try {
+            fs.unlinkSync(tmp);
+        } catch {
+            /* ignore */
+        }
         return false;
+    } finally {
+        try {
+            conn?.release();
+        } catch {
+            /* ignore */
+        }
     }
 }

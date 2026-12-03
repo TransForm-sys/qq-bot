@@ -4,6 +4,7 @@
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
+import crypto from "node:crypto";
 import { spawn } from "node:child_process";
 import { ROOT, store, publicConfig } from "./config.ts";
 import { PRESETS, providerFromPreset, customProvider, presetMeta } from "./providers.ts";
@@ -592,16 +593,30 @@ export function startWebui({ onRestartReceiver } = {}) {
     const port = cfg.webui?.port || 8787;
     const host = cfg.webui?.host || "127.0.0.1";
     const token = cfg.webui?.token || "";
+    // 安全：监听非回环地址时必须配置 token（WebUI 有改配置/跑运维的能力）
+    const loop = ["127.0.0.1", "localhost", "::1"].includes(host);
+    if (!loop && token.length < 16) {
+        console.error(`[webui] 拒绝启动：监听 ${host} 时必须配置至少 16 位的 webui.token`);
+        runtime.alert("webui-insecure", "error", `WebUI 监听 ${host} 但 token 为空或过短，已拒绝启动（请在 config.json 配置 webui.token）`);
+        return null;
+    }
+    const tokenOk = (got, want) => {
+        const a = Buffer.from(String(got || ""));
+        const b = Buffer.from(String(want || ""));
+        return a.length === b.length && a.length > 0 && crypto.timingSafeEqual(a, b);
+    };
 
     const server = http.createServer(async (req, res) => {
         const url = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);
         try {
             if (url.pathname.startsWith("/api/")) {
                 if (token) {
-                    const got = req.headers["x-token"] || url.searchParams.get("token");
-                    if (got !== token) return json(res, 401, { error: "需要访问令牌", needToken: true });
+                    // 管理 API 只认请求头；URL query 仅给 SSE（EventSource 不能带 header）
+                    const got = req.headers["x-token"] || (url.pathname === "/api/stream" ? url.searchParams.get("token") : null);
+                    if (!tokenOk(got, token)) return json(res, 401, { error: "需要访问令牌", needToken: true });
                 }
                 if (url.pathname === "/api/stream") {
+                    if (clients.size >= 20) return json(res, 503, { error: "SSE 连接数过多" });
                     res.writeHead(200, {
                         "content-type": "text/event-stream",
                         "cache-control": "no-cache",
@@ -627,6 +642,17 @@ export function startWebui({ onRestartReceiver } = {}) {
             else res.end();
         }
     });
+
+    // SSE 心跳：半开连接靠写失败清理（GPT 评审建议），同时避免代理超时断开
+    setInterval(() => {
+        for (const res of clients) {
+            try {
+                res.write(": ping\n\n");
+            } catch {
+                clients.delete(res);
+            }
+        }
+    }, 25000).unref?.();
 
     server.on("error", (e) => {
         if (e.code === "EADDRINUSE") console.error(`[webui] 端口 ${port} 已被占用，控制台未启动`);

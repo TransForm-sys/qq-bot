@@ -1,4 +1,5 @@
 // 入口：配置 -> 插件 -> 接收轮询 -> 引擎 -> UI 发送，同时起 WebUI 控制台。
+import fs from "node:fs";
 import path from "node:path";
 import { ROOT, store } from "./config.ts";
 import { createEngine } from "./engine.ts";
@@ -15,6 +16,36 @@ import { startOps } from "./ops.ts";
 import { parkIfConfigured } from "./send-ui.ts";
 import { ensureWindowBinding } from "./winfind.ts";
 import * as db from "./db.ts";
+import * as media from "./media.ts";
+
+// 单实例锁：防止 `npm run bot` 或手工启动开出第二个进程抢 UI/重复回复（GPT 评审建议）。
+// 计划任务本身是 IgnoreNew，这个锁兜住计划任务之外的启动方式；崩溃留下的锁按 PID 判活。
+const LOCK = path.join(ROOT, "data", "bot.lock");
+try {
+    const prev = Number(fs.readFileSync(LOCK, "utf8").trim());
+    if (prev && prev !== process.pid) {
+        process.kill(prev, 0); // 存活则抛不出异常
+        console.error(`[bot] 已有实例在运行 pid=${prev}，本进程退出（避免双实例抢 UI）`);
+        process.exit(1);
+    }
+} catch {
+    /* 没有锁 / 锁里的进程已不在：继续 */
+}
+try {
+    fs.mkdirSync(path.dirname(LOCK), { recursive: true });
+    fs.writeFileSync(LOCK, String(process.pid));
+} catch {
+    /* 锁写不进去不影响启动 */
+}
+process.on("exit", () => {
+    try {
+        if (String(fs.readFileSync(LOCK, "utf8")).trim() === String(process.pid)) fs.unlinkSync(LOCK);
+    } catch {
+        /* ignore */
+    }
+});
+process.on("SIGINT", () => process.exit(0));
+process.on("SIGTERM", () => process.exit(0));
 
 // 接收器拿到的是 live 视图：配置热更新后无需重启进程，下一轮 tick 就用新值
 const live = new Proxy({}, { get: (_, key) => store.get()[key] });
@@ -88,6 +119,8 @@ startHeartbeat();
 // P1：启动后回放崩溃/重启遗留的未处理入站（过期不回、已发过不重复）
 setTimeout(() => {
     engine.replayStale().catch(() => {});
+    // 恢复崩溃前未完成的图片/文件任务（media_jobs）
+    media.replayPendingMedia(engine.handle);
 }, 8000);
 
 // P1.5：每 10 秒泵一次"到点可重试"的入站（LLM/网络临时故障的退避重试）
