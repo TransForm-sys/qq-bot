@@ -11,6 +11,7 @@ import { PRESETS, providerFromPreset, customProvider, presetMeta } from "./provi
 import { chat, listModels, testProvider, getHealth, resolveCandidates } from "./llm.ts";
 import { plugins, PLUGIN_TEMPLATE } from "./plugins.ts";
 import { runtime, snapshot } from "./runtime.ts";
+import * as db from "./db.ts";
 
 const WEB_DIR = path.join(ROOT, "webui");
 const DATA = path.join(ROOT, "data");
@@ -254,6 +255,24 @@ async function handleApi(req, res, url) {
 
     // --- state ---
     if (parts[0] === "state" && method === "GET") return json(res, 200, statePayload());
+
+    // --- 发送队列人工处理（死信/待确认）---
+    if (parts[0] === "outbox" && method === "GET") {
+        const limit = Math.min(200, Math.max(1, Number(q.get("limit") || 100)));
+        return json(res, 200, { ok: true, ...(await db.listManualOutbox(limit)), serverNow: Date.now() });
+    }
+    if (parts[0] === "outbox" && parts[1] === "retry" && method === "POST") {
+        const body = await readBody(req);
+        const r = await db.retryOutboxManual(Number(body.id), Number(body.extendMs) || 0);
+        runtime.action("outbox-retry", r.ok, r.ok ? `id=${body.id}` : String(r.error || ""));
+        return json(res, r.ok ? 200 : 400, r);
+    }
+    if (parts[0] === "outbox" && parts[1] === "dismiss" && method === "POST") {
+        const body = await readBody(req);
+        const r = await db.dismissOutboxManual(Number(body.id), String(body.note || "").slice(0, 100));
+        runtime.action("outbox-dismiss", r.ok, r.ok ? `id=${body.id}` : String(r.error || ""));
+        return json(res, r.ok ? 200 : 400, r);
+    }
     if (parts[0] === "presets" && method === "GET") {
         return json(
             res,

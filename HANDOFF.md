@@ -3402,3 +3402,34 @@ GPT 评审建议：每日 JSON 备份虽然生成成功，但从未真正恢复�
 - 需要 `qqbot_restore` 库与授权（mysql-setup 新建会自动建；旧安装按 README 手动执行一次）。
 - 恢复演练只验证"备份可导入且计数一致"，不做**在线切换**（不把线上库替换成备份）；真正的灾难恢复仍是人工操作。
 - 大表时逐行导入较慢；当前数据量（百行级）无感，后续可改批量插入。
+
+---
+
+## 50. 2026-12-03 WebUI 发送队列：死信 / UNCERTAIN 人工处理（v0.4.4）
+
+### 50.1 背景
+
+v0.4.2 引入 `dead`（死信）与既有的 `uncertain`（发送中断、可能已发出）后，只能查数据库处理。GPT 评审建议给 WebUI 增加人工核实入口。
+
+### 50.2 实现
+
+- **DB（`src/db.ts`）**：
+  - `listManualOutbox(limit)`：列出 `dead/uncertain`，含目标、正文（前 1000 字）、尝试次数、错误、分段进度；
+  - `retryOutboxManual(id, extendMs)`：仅允许 dead/uncertain → 重置 `attempts=0, next_attempt_at=0, error=NULL`，**延长 `expires_at`**（默认 +10 分钟，否则过期记录不会被 `dueOutbox` 选中）；`sent_parts` 保留 → 分段从断点续发；
+  - `dismissOutboxManual(id, note)`：转新终态 **`dropped`**（不发送、不重试、不计入死信告警），错误字段追加 `manual-ack` 备注。`dueOutbox` 天然排除。
+- **API（`src/webui.ts`）**：`GET /api/outbox`、`POST /api/outbox/retry`、`POST /api/outbox/dismiss`；操作写入 `runtime.actions`（`outbox-retry` / `outbox-dismiss`）供审计；沿用 WebUI token 保护。
+- **前端（`webui/`）**：新增「发送队列」导航页；死信/待确认徽标、目标、时间、尝试次数、分段进度、错误与正文摘要；「重试」「标记已处理」；`uncertain` 重试弹出**重复发送风险**确认框；新增 `outbox-*` 样式。
+
+### 50.3 验证（VM，真实 MySQL + 真实 WebUI）
+
+- 造 3 条测试记录（2 dead + 1 uncertain）：`GET /api/outbox` 正确列出，`counts={dead:2,uncertain:1}`；
+- `POST retry`（dead）→ `ok=true`，状态变 `pending`，`expires_at` 已延长；
+- `POST dismiss`（uncertain）→ `ok=true`，状态 `dropped`，错误含 `manual-ack`，列表中不再出现；
+- 页面静态检查：`/` 返回的 `index.html` 含 `data-route="outbox"`，`app.js` 含 `viewOutbox`，`style.css` 含 `outbox-row`；
+- 测试记录已清理；bot 重启后 PID 1984、alerts=0。
+
+### 50.4 边界
+
+- `dropped` 是终态，WebUI 不提供“恢复”，需要时只能改库；
+- 重试 `uncertain` 仍可能造成对方收到重复消息（发送结果本身不可知），所以前端强制确认，默认建议先人工在 QQ 里核实；
+- 管理接口和配置接口一样，只要 token 配置了就需要 `x-token`。

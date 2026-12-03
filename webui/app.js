@@ -25,7 +25,8 @@ const ROUTES = {
   models: "模型供应",
   plugins: "插件",
   logs: "日志",
-  sessions: "会话记忆"
+  sessions: "会话记忆",
+  outbox: "发送队列"
 };
 
 function esc(s) {
@@ -137,7 +138,8 @@ function render() {
     models: viewModels,
     plugins: viewPlugins,
     logs: viewLogs,
-    sessions: viewSessions
+    sessions: viewSessions,
+    outbox: viewOutbox
   }[S.route];
   if (fn) fn(view);
   view.scrollTop = S.route === "overview" ? scroll : 0;
@@ -1489,6 +1491,82 @@ async function viewSessions(view) {
       }
     })
   );
+}
+
+/* ---------------- 发送队列（死信/待确认） ---------------- */
+function viewOutbox(view) {
+  view.innerHTML = `<div class="empty"><span class="spinner"></span> 读取发送队列…</div>`;
+  loadOutbox(view);
+}
+
+async function loadOutbox(view) {
+  let r;
+  try {
+    r = await api("/outbox?limit=100");
+  } catch (e) {
+    view.innerHTML = `<div class="empty">读取失败：${esc(e.message)}</div>`;
+    return;
+  }
+  const items = r.items || [];
+  view.innerHTML = `
+    <div class="card">
+      <div class="card-hd"><h3>发送队列（死信 / 待确认）</h3>
+        <span class="sub">死信 ${r.counts.dead} · 待确认 ${r.counts.uncertain}</span>
+        <div class="grow"></div><button class="btn sm ghost" id="ob-refresh">刷新</button>
+      </div>
+      <div class="small dim" style="padding:0 14px 10px">
+        死信 = 多次发送失败已停止自动重试；待确认 = 发送过程中进程崩溃，可能已经发出（重试有重复风险）。不需要时点“标记已处理”。
+      </div>
+      ${items.length ? `<div class="outbox-list">${items.map(outboxRow).join("")}</div>` : `<div class="empty">队列为空，一切正常。</div>`}
+    </div>`;
+  $("#ob-refresh", view).addEventListener("click", () => loadOutbox($("#view")));
+  $$("[data-retry]", view).forEach((btn) =>
+    btn.addEventListener("click", async () => {
+      const id = Number(btn.dataset.retry);
+      const it = items.find((x) => x.id === id);
+      const msg =
+        it && it.status === "uncertain"
+          ? `#${id} 的发送状态未知，可能已经发出。重试可能导致对方收到重复消息。\n\n仍然重试？`
+          : `重新入队发送 #${id}？（到期时间会延长）`;
+      if (!confirm(msg)) return;
+      try {
+        await api("/outbox/retry", { method: "POST", body: { id } });
+        toast("已重新入队");
+        loadOutbox($("#view"));
+      } catch (e) {
+        toast(e.message, "err");
+      }
+    })
+  );
+  $$("[data-dismiss]", view).forEach((btn) =>
+    btn.addEventListener("click", async () => {
+      const id = Number(btn.dataset.dismiss);
+      if (!confirm(`标记 #${id} 为已处理？不会发送任何内容。`)) return;
+      try {
+        await api("/outbox/dismiss", { method: "POST", body: { id } });
+        toast("已标记处理");
+        loadOutbox($("#view"));
+      } catch (e) {
+        toast(e.message, "err");
+      }
+    })
+  );
+}
+
+function outboxRow(it) {
+  const badge = it.status === "dead" ? `<span class="badge err">死信</span>` : `<span class="badge warn">待确认</span>`;
+  return `<div class="outbox-row">
+    <div class="outbox-top">
+      <span class="mono tiny dim">#${it.id}</span>${badge}
+      <span class="k">${esc(it.target || "(空目标)")}</span>
+      <span class="tiny dim">${dateTime(it.createdAt)} · 尝试 ${it.attempts}${it.parts > 1 ? ` · 分段 ${it.sentParts}/${it.parts}` : ""}</span>
+      <div class="grow"></div>
+      <button class="btn sm" data-retry="${it.id}">重试</button>
+      <button class="btn sm ghost" data-dismiss="${it.id}">标记已处理</button>
+    </div>
+    <div class="outbox-text">${esc((it.text || "").slice(0, 300))}${(it.text || "").length > 300 ? "…" : ""}</div>
+    ${it.error ? `<div class="tiny dim" style="margin-top:4px">错误：${esc(it.error)}</div>` : ""}
+  </div>`;
 }
 
 /* ---------------- 测试对话 ---------------- */

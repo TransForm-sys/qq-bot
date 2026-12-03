@@ -744,6 +744,82 @@ export async function rescheduleOrExpire(id: number, err: string) {
     }
 }
 
+// —— WebUI 人工处理：死信（dead）与待确认（uncertain）——
+export async function listManualOutbox(limit = 100) {
+    try {
+        await ready();
+        const [rows] = await pool.execute(
+            "SELECT id,target,LEFT(text,1000) AS text,status,attempts,error,created_at,sent_at,session_key,parts_json,sent_parts,expires_at FROM outbox WHERE status IN ('dead','uncertain') ORDER BY id DESC LIMIT ?",
+            [limit]
+        );
+        const [counts] = await pool.query("SELECT status, COUNT(*) c FROM outbox WHERE status IN ('dead','uncertain') GROUP BY status");
+        const countMap: Record<string, number> = {};
+        for (const r of counts as any[]) countMap[r.status] = Number(r.c);
+        return {
+            items: (rows as any[]).map((r) => {
+                let parts = 0;
+                try {
+                    const j = r.parts_json ? JSON.parse(r.parts_json) : null;
+                    if (Array.isArray(j)) parts = j.length;
+                } catch {
+                    /* ignore */
+                }
+                return {
+                    id: Number(r.id),
+                    target: String(r.target || ""),
+                    text: String(r.text || ""),
+                    status: String(r.status),
+                    attempts: Number(r.attempts || 0),
+                    error: r.error ? String(r.error) : "",
+                    createdAt: Number(r.created_at || 0),
+                    sentAt: r.sent_at == null ? null : Number(r.sent_at),
+                    sessionKey: String(r.session_key || ""),
+                    parts,
+                    sentParts: Number(r.sent_parts || 0),
+                    expiresAt: Number(r.expires_at || 0)
+                };
+            }),
+            counts: { dead: countMap.dead || 0, uncertain: countMap.uncertain || 0 }
+        };
+    } catch {
+        return { items: [], counts: { dead: 0, uncertain: 0 } };
+    }
+}
+
+// 人工重试：只允许 dead/uncertain；重置次数并延长到期时间（dead 一般已过期，否则 dueOutbox 不会选中）
+export async function retryOutboxManual(id: number, extendMs = 600000) {
+    try {
+        await ready();
+        const [rows] = await pool.execute("SELECT status, expires_at FROM outbox WHERE id=?", [id]);
+        const row = (rows as any[])[0];
+        if (!row) return { ok: false, error: "记录不存在" };
+        if (!["dead", "uncertain"].includes(String(row.status))) return { ok: false, error: "只允许处理 dead/uncertain" };
+        const now = Date.now();
+        const expires = Math.max(now + Math.max(60000, Number(extendMs) || 600000), Number(row.expires_at || 0));
+        await pool.execute("UPDATE outbox SET status='pending', attempts=0, next_attempt_at=0, error=NULL, expires_at=? WHERE id=?", [expires, id]);
+        return { ok: true, id, expiresAt: expires };
+    } catch (e) {
+        return { ok: false, error: String(e).slice(0, 160) };
+    }
+}
+
+// 人工标记已处理：不发送，转 dropped（终态；不参与自动重试，也不再触发死信告警）
+export async function dismissOutboxManual(id: number, note = "") {
+    try {
+        await ready();
+        const [rows] = await pool.execute("SELECT status, error FROM outbox WHERE id=?", [id]);
+        const row = (rows as any[])[0];
+        if (!row) return { ok: false, error: "记录不存在" };
+        if (!["dead", "uncertain"].includes(String(row.status))) return { ok: false, error: "只允许处理 dead/uncertain" };
+        const old = row.error ? String(row.error) : "";
+        const err = ("manual-ack" + (note ? ": " + note : "") + (old ? " | " + old : "")).slice(0, 300);
+        await pool.execute("UPDATE outbox SET status='dropped', next_attempt_at=0, error=? WHERE id=?", [err, id]);
+        return { ok: true, id };
+    } catch (e) {
+        return { ok: false, error: String(e).slice(0, 160) };
+    }
+}
+
 // 到点可重试的入站（泵每 N 秒拉一次）
 export async function dueRetries(now: number, limit = 10): Promise<Array<{ id: number; evt: any; expiresAt: number }>> {
     try {
