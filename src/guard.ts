@@ -65,11 +65,13 @@ export function startGuard(opts: { restartReceiver?: () => Promise<any> | any } 
         const g = await runGuardPs();
         const hb = hbAgeMs();
         const q = await db.stats();
+        const media = await db.mediaStats();
         const queue = {
             inboxRetry: sumStatus(q.inbox, "retry"),
             inboxFailed: sumStatus(q.inbox, "failed"),
             outboxFailed: sumStatus(q.outbox, "failed"),
-            outboxDead: sumStatus(q.outbox, "dead")
+            outboxDead: sumStatus(q.outbox, "dead"),
+            mediaDead: Number(media.dead || 0)
         };
         const checks = {
             qq: g?.qq ?? -1,
@@ -79,7 +81,8 @@ export function startGuard(opts: { restartReceiver?: () => Promise<any> | any } 
             hbAgeMs: hb,
             recvStreak: runtime.receiverHealth.snapshotFailStreak,
             focusFails: runtime.sendHealth.focusFails,
-            queue
+            queue,
+            media
         };
         let ok = true;
 
@@ -172,6 +175,12 @@ export function startGuard(opts: { restartReceiver?: () => Promise<any> | any } 
             runtime.alert("guard-deadletter", "warn", `有 ${queue.outboxDead} 条死信（永久失败，不再自动重试），建议人工核查`);
         } else if (runtime.hasAlert("guard-deadletter")) {
             runtime.clearAlert("guard-deadletter");
+        }
+        // 媒体任务死信（图片/文件处理超过重试上限）
+        if (queue.mediaDead > 0) {
+            runtime.alert("guard-media-dead", "warn", `媒体任务有 ${queue.mediaDead} 条 dead（图片/文件处理永久失败），可在 WebUI 查看统计`);
+        } else if (runtime.hasAlert("guard-media-dead")) {
+            runtime.clearAlert("guard-media-dead");
         }
 
         runtime.guard = { at: Date.now(), ok, checks };

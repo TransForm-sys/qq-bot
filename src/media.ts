@@ -1,15 +1,15 @@
 // 媒体独立处理队列（第三阶段）：图片"看图"、文件"读名/读文本"放在**独立的串行链**里跑，
 // 不占用主引擎的串行链（主链管 LLM 回复 + UI 发送）。描述完成后，合成一条"文本事件"
-// 重新塞回主链（engine.handleImpl），所以发送/记忆/LLM 仍在单链上，不会并发抢 UI。
+// 重新塞回主链（engine.handle），所以发送/记忆/LLM 仍在单链上，不会并发抢 UI。
 //
 // 去重：图片有"通知"和"缩略图监视"两条通道，可能同一张图各来一次。
-//   - seenBase：按图片 md5（文件名 base）去重，谁先认领谁处理（本进程快速去重，有容量上限）；
-//   - handledAt：按会话记录"最近处理过图片"的时间，通知通道扑空时若近期刚处理过就跳过，
-//     避免"监视通道回了、通知通道又回看不见"。
+//   - media_jobs.msg_key 唯一：跨进程/重启的持久去重；
+//   - seenBase：本进程按图片 md5 的快速去重（有容量上限）；
+//   - handledAt：按会话记录"最近处理过图片"的时间，通知通道扑空时若近期刚处理过就跳过。
 //
-// 持久化（GPT 评审建议）：每个图片/文件任务先写 media_jobs 表（msg_key 唯一），处理完标记 done；
-// 进程崩溃重启后 replayPendingMedia() 会把 pending/processing 的任务重新跑一遍——
-// 不再出现"inbox 已 done 但图丢了"的情况。去重仍由 msg_key + 合成事件的 msgId 保证不重复回复。
+// 状态机（GPT 任务书 P1）：pending → processing → done；失败 → retry（指数退避）→ processing；
+// 超过 5 次 → dead（永久失败，保留记录）；进程崩溃遗留的 processing 在启动时改回 pending。
+// 认领用数据库条件更新（claimMediaJob），同一条任务只会被一个执行器处理。
 import fs from "node:fs";
 import path from "node:path";
 import { store } from "./config.ts";
@@ -18,11 +18,11 @@ import { describeImage, waitForImage, markSeen, resolveTencentRoot } from "./rec
 import * as db from "./db.ts";
 
 let chain = Promise.resolve();
-const queuedMsg = new Set();
+let dispatchFn = null;
 const seenBase = new Map<string, number>();
 const SEEN_CAP = 500;
 const handledAt = new Map(); // sessionKey -> last handled ms
-const claimedFiles = new Map(); // file path -> claim ts (防止 A.pdf/B.txt 连发时同一文件被读两次)
+const claimedFiles = new Map(); // file path -> claim ts（防止 A.pdf/B.txt 连发时同一文件被读两次）
 const FILE_CLAIM_MS = 10 * 60 * 1000;
 
 function sessionKey(evt) {
@@ -57,40 +57,116 @@ function pruneClaims() {
     }
 }
 
+// engine 的 handle 必须先注册，媒体任务完成时要靠它把合成文本送回主链
+export function setDispatch(fn) {
+    if (typeof fn === "function") dispatchFn = fn;
+}
+
+function dispatchSynthesized(evt) {
+    if (!dispatchFn) {
+        // 不静默：没有主链入口时让任务失败进入 retry，等下一轮恢复
+        throw new Error("engine handle 未就绪，媒体结果无法回主链");
+    }
+    dispatchFn(evt);
+}
+
 export function looksLikeFile(text) {
     return /\[文件\]|\[文件消息\]/.test(String(text || ""));
 }
 
 export function enqueueImage(evt, dispatch) {
-    const id = mediaKey(evt);
-    if (!id || queuedMsg.has(id)) return;
-    queuedMsg.add(id);
+    enqueue(evt, dispatch, "image");
+}
+export function enqueueFile(evt, dispatch) {
+    enqueue(evt, dispatch, "file");
+}
+
+function enqueue(evt, dispatch, type) {
+    if (typeof dispatch === "function") dispatchFn = dispatch;
+    const key = mediaKey(evt);
+    if (!key) return;
     chain = chain
         .then(async () => {
-            try {
-                const job = await db.addMediaJob(evt, id, "image");
-                if (!job.inserted && !job.error) return; // 重复任务（已处理/已在队列）
+            const job = await db.addMediaJob(evt, key, type, sessionKey(evt), evt.imagePath || null);
+            if (job.error) {
+                // MySQL 不可用：与主链降级策略一致——直接内存处理，不因队列故障丢图
+                runtime.alert("media-queue", "warn", "MySQL 不可用：媒体任务未落库，已降级直接处理");
                 try {
-                    await processImage(evt, dispatch);
-                    if (job.id) await db.markMediaJob(job.id, "done");
+                    if (type === "file") await processFileOnce(evt);
+                    else await processImageOnce(evt);
                 } catch (e) {
-                    if (job.id) await db.markMediaJob(job.id, "failed", String(e));
-                    throw e;
+                    runtime.error("media-degraded", e);
                 }
-            } finally {
-                queuedMsg.delete(id);
+                return;
             }
+            if (!job.inserted) return; // 已存在（pending/retry/done/dead）：交给 pump 按状态处理
+            runtime.action("media-enqueue", true, `${type} #${job.id}`);
+            console.log(`[media] enqueue ${type} job #${job.id}`);
+            await pumpMedia();
         })
         .catch((e) => runtime.error("media", e));
 }
 
-async function processImage(evt, dispatch) {
+// 调度到期任务：pending 立即、retry 按 next_attempt_at；认领失败（别的执行器拿了）就跳过。
+export function pumpMedia(dispatch) {
+    if (typeof dispatch === "function") dispatchFn = dispatch;
+    chain = chain
+        .then(async () => {
+            if (!dispatchFn) return;
+            const jobs = await db.dueMediaJobs(Date.now(), 10);
+            for (const job of jobs) {
+                const claimed = await db.claimMediaJob(job.id);
+                if (!claimed) continue;
+                console.log(`[media] claim job #${job.id} attempt=${job.attempts + 1} type=${job.mediaType}`);
+                try {
+                    const evt = { ...job.evt };
+                    if (job.mediaPath && !evt.imagePath && job.mediaType !== "file") evt.imagePath = job.mediaPath;
+                    if (job.mediaType === "file") await processFileOnce(evt);
+                    else await processImageOnce(evt);
+                    await db.completeMediaJob(job.id);
+                    runtime.action("media-done", true, `#${job.id} ${job.mediaType}`);
+                    console.log(`[media] done job #${job.id}`);
+                } catch (e) {
+                    const r = await db.failMediaJob(job.id, String(e));
+                    const msg = String(e).slice(0, 120);
+                    if (r.status === "dead") {
+                        runtime.alert("media-dead", "warn", `媒体任务 #${job.id} 超过重试上限进入 dead：${msg}`);
+                        runtime.action("media-dead", false, `#${job.id} ${msg.slice(0, 80)}`);
+                    } else {
+                        const wait = Math.max(0, Math.round(((r.nextAttemptAt || Date.now()) - Date.now()) / 1000));
+                        runtime.alert("media-retry", "warn", `媒体任务 #${job.id} 失败，约 ${wait}s 后重试：${msg}`);
+                        runtime.action("media-retry", false, `#${job.id} ${msg.slice(0, 80)}`);
+                    }
+                    console.error(`[media] job #${job.id} failed (${r.status}):`, msg);
+                }
+            }
+        })
+        .catch((e) => runtime.error("media-pump", e));
+    return chain;
+}
+
+// 启动恢复：processing → pending（db.init 已做一次，这里兜底并可独立测试）+ 恢复调度。
+// dispatch 必须由 index.ts 在 engine 创建后传入。
+export async function recoverMedia(dispatch) {
+    if (typeof dispatch === "function") dispatchFn = dispatch;
+    const moved = await db.recoverMediaState();
+    const stats = await db.mediaStats();
+    const pending = Number(stats.pending || 0) + Number(stats.retry || 0);
+    if (moved) console.log(`[media] 崩溃恢复：${moved} 个 processing 任务重新排队`);
+    if (pending) {
+        runtime.action("media-recover", true, `pending=${stats.pending || 0} retry=${stats.retry || 0} dead=${stats.dead || 0}`);
+        console.log(`[media] 启动恢复：pending=${stats.pending || 0} retry=${stats.retry || 0} dead=${stats.dead || 0}`);
+    }
+    await pumpMedia();
+    return stats;
+}
+
+async function processImageOnce(evt) {
     const cfg = store.get();
     const key = sessionKey(evt);
     let p = evt.imagePath || null;
 
     if (p) {
-        // 缩略图监视通道：路径已确定
         const base = baseOf(p);
         if (seenBase.has(base)) return;
         seenBase.set(base, Date.now());
@@ -103,12 +179,10 @@ async function processImage(evt, dispatch) {
         handledAt.set(key, Date.now());
         pruneHandled();
     } else {
-        // 通知通道：本会话近期刚处理过图片 => 另一条通道已回，跳过
         if (Date.now() - (handledAt.get(key) || 0) < 120000) return;
         p = await waitForImage(evt.selfUin || cfg.botUin, evt.time ?? Date.now());
         if (!p) {
-            // 真没图：合成一条文本事件回主链（按文字处理，并会触发 recv-image-miss 语义）
-            dispatch({ ...evt, mediaDone: true, imagePath: undefined, msgId: (evt.msgId || "img") + "-noimg", time: Date.now() });
+            dispatchSynthesized({ ...evt, mediaDone: true, imagePath: undefined, msgId: (evt.msgId || "img") + "-noimg", time: Date.now() });
             return;
         }
         const base = baseOf(p);
@@ -124,42 +198,17 @@ async function processImage(evt, dispatch) {
         pruneHandled();
     }
 
-    const desc = await describeImage(cfg, p).catch(() => null);
-    if (!desc) {
-        dispatch({ ...evt, mediaDone: true, imagePath: undefined, msgId: (evt.msgId || "img") + "-nodesc", time: Date.now() });
-        return;
-    }
+    // 描述失败（网络/模型临时错误）抛出去 -> 任务进入 retry；不再"失败也当成功"
+    const desc = await describeImage(cfg, p);
+    if (!desc) throw new Error("describeImage 返回空描述");
     const prefix = evt.kind === "group" ? `${evt.senderName || "群友"}: ` : "";
     const caption = String(evt.text || "").replace(/\[图片\]|\[图片消息\]|\[闪照\]/g, "").trim();
     const text = `${prefix}[图片]（系统识别到的画面，不是对方打的字：${desc}）${caption ? "；对方还说：" + caption : ""}`;
     runtime.action("media-image", true, `已识别 ${path.basename(p)}`);
-    dispatch({ ...evt, text, mediaDone: true, imagePath: undefined, msgId: (evt.msgId || "img") + "-desc", time: Date.now() });
+    dispatchSynthesized({ ...evt, text, mediaDone: true, imagePath: undefined, msgId: (evt.msgId || "img") + "-desc", time: Date.now() });
 }
 
-export function enqueueFile(evt, dispatch) {
-    const id = mediaKey(evt);
-    if (!id || queuedMsg.has(id)) return;
-    queuedMsg.add(id);
-    chain = chain
-        .then(async () => {
-            try {
-                const job = await db.addMediaJob(evt, id, "file");
-                if (!job.inserted && !job.error) return;
-                try {
-                    await processFile(evt, dispatch);
-                    if (job.id) await db.markMediaJob(job.id, "done");
-                } catch (e) {
-                    if (job.id) await db.markMediaJob(job.id, "failed", String(e));
-                    throw e;
-                }
-            } finally {
-                queuedMsg.delete(id);
-            }
-        })
-        .catch((e) => runtime.error("media", e));
-}
-
-async function processFile(evt, dispatch) {
+async function processFileOnce(evt) {
     const cfg = store.get();
     const at = evt.time ?? Date.now();
     const cands = recentFiles(cfg.botUin, at, 60000).filter((info) => !claimedFiles.has(info.path));
@@ -167,8 +216,6 @@ async function processFile(evt, dispatch) {
     if (cands.length === 1) {
         info = cands[0];
     } else if (cands.length > 1) {
-        // 有多个候选：若能按文件名精确匹配就用它；否则按落盘时间差排序，
-        // 最近两个文件在 3 秒内落地说明连发，无法确定哪条消息对应哪个文件 -> 不猜（GPT 评审建议）
         const raw = String(evt.text || "");
         const named = cands.filter((c) => raw.includes(c.name));
         if (named.length === 1) {
@@ -179,8 +226,7 @@ async function processFile(evt, dispatch) {
             else console.log(`[media] 文件归属歧义（${cands.map((c) => c.name).slice(0, 3).join(", ")}），本条不读文件内容`);
         }
     }
-    const text0 = String(evt.text || "");
-    let text = text0;
+    let text = String(evt.text || "");
     if (info) {
         claimedFiles.set(info.path, Date.now());
         pruneClaims();
@@ -195,28 +241,7 @@ async function processFile(evt, dispatch) {
         text = `[文件]（对方发来文件：${info.name}，约 ${Math.round(info.size / 1024)}KB）${excerpt ? "；内容开头：" + excerpt : ""}`;
         runtime.action("media-file", true, info.name);
     }
-    dispatch({ ...evt, text, mediaDone: true, msgId: (evt.msgId || "file") + "-file", time: Date.now() });
-}
-
-// 进程重启后恢复未完成的媒体任务（崩溃不再丢图/丢文件）
-export function replayPendingMedia(dispatch) {
-    chain = chain
-        .then(async () => {
-            const jobs = await db.pendingMediaJobs(20);
-            if (!jobs.length) return;
-            console.log(`[media] 恢复 ${jobs.length} 个未完成的媒体任务`);
-            for (const job of jobs) {
-                try {
-                    if (job.mediaType === "file") await processFile(job.evt, dispatch);
-                    else await processImage(job.evt, dispatch);
-                    await db.markMediaJob(job.id, "done");
-                } catch (e) {
-                    await db.markMediaJob(job.id, "failed", String(e));
-                    runtime.error("media-replay", e);
-                }
-            }
-        })
-        .catch((e) => runtime.error("media", e));
+    dispatchSynthesized({ ...evt, text, mediaDone: true, msgId: (evt.msgId || "file") + "-file", time: Date.now() });
 }
 
 // 找 QQ 数据根下 File/Ori 里、落盘时间在窗口内的文件（File/Ori/<hash>/<原名>）

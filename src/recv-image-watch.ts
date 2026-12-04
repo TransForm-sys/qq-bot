@@ -21,6 +21,31 @@ const ORPHAN_MS = 45000; // 找不到会话身份时最多等这么久，超了�
 // 8 秒内通知通道认走了（markSeen），本通道就不再碰；图不弹通知时才由本通道兜底。
 const GRACE_MS = 8000;
 
+// 候选生命周期：首次发现 -> 关联/派发 -> 终态（派发/丢弃/过期）。
+// 只用于日志与内存上限；真正的去重在 image_seen / media_jobs。
+const candidates = new Map(); // base -> { firstSeen, lastSeen }
+function noteCandidate(base) {
+    const now = Date.now();
+    const c = candidates.get(base);
+    if (c) c.lastSeen = now;
+    else {
+        candidates.set(base, { firstSeen: now, lastSeen: now });
+        console.log(`[img-watch] 候选 ${base.slice(0, 10)} 首次发现`);
+    }
+}
+function dropCandidate(base, why) {
+    if (candidates.delete(base)) console.log(`[img-watch] 候选 ${base.slice(0, 10)} ${why}`);
+}
+function pruneCandidates() {
+    const cutoff = Date.now() - SCAN_WINDOW_MS * 2;
+    for (const [base, c] of candidates) {
+        if (c.lastSeen < cutoff) {
+            candidates.delete(base);
+            console.log(`[img-watch] 候选 ${base.slice(0, 10)} 过期（未派发，超过扫描窗口 2 倍）`);
+        }
+    }
+}
+
 export function startImageWatcher(cfgLive, onEvent) {
     const startedAt = Date.now();
     let stopped = false;
@@ -44,6 +69,7 @@ export function startImageWatcher(cfgLive, onEvent) {
 
             const now = Date.now();
             const rows = recentThumbs(uin, now, SCAN_WINDOW_MS);
+            pruneCandidates();
             if (!rows.length) return;
 
             // 从旧到新处理，连发多图时顺序才对
@@ -54,7 +80,11 @@ export function startImageWatcher(cfgLive, onEvent) {
                 if (row.mtime < startedAt - BOOT_GRACE_MS) continue;
                 if (row.size < MIN_BYTES) continue;
                 if (now - row.mtime < GRACE_MS) continue; // 让通知通道先认领（它带配文、更准）
-                if (await isSeen(row.base)) continue;
+                noteCandidate(row.base);
+                if (await isSeen(row.base)) {
+                    dropCandidate(row.base, "已由通知通道处理");
+                    continue;
+                }
 
                 // 优先用"最近的会话"；但近期同时活跃多个会话时，归属不可靠。
                 // 宁可丢图，也不能把图片描述发到错误的聊天窗口（GPT 评审建议，见 HANDOFF 47）：
@@ -66,6 +96,7 @@ export function startImageWatcher(cfgLive, onEvent) {
                 if (ref && tags.size > 1) {
                     if (now - row.mtime < ORPHAN_MS) continue;
                     await markSeen(row.base);
+                    dropCandidate(row.base, "多会话歧义丢弃");
                     console.log(`[img-watch] ${row.name} 同时存在 ${tags.size} 个近期会话，无法确定归属，已丢弃`);
                     continue;
                 }
@@ -73,6 +104,7 @@ export function startImageWatcher(cfgLive, onEvent) {
                 if (!ref) {
                     if (now - row.mtime < ORPHAN_MS) continue; // 等对方把话说完
                     await markSeen(row.base);
+                    dropCandidate(row.base, "无可归属会话丢弃");
                     console.log(`[img-watch] ${row.name} 没有可归属的会话，已丢弃`);
                     continue;
                 }
@@ -102,6 +134,7 @@ export function startImageWatcher(cfgLive, onEvent) {
                         previewOnly: true,
                         via: "thumb-watch"
                     });
+                    dropCandidate(row.base, "已派发");
                 } catch (e) {
                     console.log(`[img-watch] 派发失败: ${String(e).slice(0, 140)}`);
                 }

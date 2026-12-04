@@ -259,7 +259,7 @@ async function handleApi(req, res, url) {
     // --- 发送队列人工处理（死信/待确认）---
     if (parts[0] === "outbox" && method === "GET") {
         const limit = Math.min(200, Math.max(1, Number(q.get("limit") || 100)));
-        return json(res, 200, { ok: true, ...(await db.listManualOutbox(limit)), serverNow: Date.now() });
+        return json(res, 200, { ok: true, ...(await db.listManualOutbox(limit)), media: await db.mediaStats(), serverNow: Date.now() });
     }
     if (parts[0] === "outbox" && parts[1] === "retry" && method === "POST") {
         const body = await readBody(req);

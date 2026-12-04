@@ -124,8 +124,11 @@ const DDL = [
       msg_key VARCHAR(191) NOT NULL UNIQUE,
       evt LONGTEXT NOT NULL,
       media_type VARCHAR(16) NOT NULL,
+      session_key VARCHAR(255) NULL,
+      media_path TEXT NULL,
       status VARCHAR(16) NOT NULL DEFAULT 'pending',
       attempts INT NOT NULL DEFAULT 0,
+      next_attempt_at BIGINT NOT NULL DEFAULT 0,
       last_error TEXT NULL,
       created_at BIGINT NOT NULL,
       updated_at BIGINT NOT NULL,
@@ -153,7 +156,10 @@ async function init() {
     // 老库补列（MySQL 重复列错误码 ER_DUP_FIELDNAME=1060，忽略）
     for (const ddl of [
         "ALTER TABLE outbox ADD COLUMN parts_json MEDIUMTEXT NULL",
-        "ALTER TABLE outbox ADD COLUMN sent_parts INT NOT NULL DEFAULT 0"
+        "ALTER TABLE outbox ADD COLUMN sent_parts INT NOT NULL DEFAULT 0",
+        "ALTER TABLE media_jobs ADD COLUMN session_key VARCHAR(255) NULL",
+        "ALTER TABLE media_jobs ADD COLUMN media_path TEXT NULL",
+        "ALTER TABLE media_jobs ADD COLUMN next_attempt_at BIGINT NOT NULL DEFAULT 0"
     ]) {
         try {
             await pool.query(ddl);
@@ -168,8 +174,9 @@ async function init() {
     await pool.execute("UPDATE outbox SET status='uncertain', error='crashed-in-send' WHERE status='sending'");
     // 达到重试上限的 failed 是死信：转 dead，dueOutbox 不再自动重试（旧版本会无限重试）
     await pool.execute("UPDATE outbox SET status='dead', next_attempt_at=0 WHERE status='failed' AND attempts >= 5");
-    // 媒体任务：上次处理到一半的重新排队
-    await pool.execute("UPDATE media_jobs SET status='pending', updated_at=? WHERE status='processing'", [Date.now()]);
+    // 媒体任务：上次处理到一半的重新排队；旧版本遗留的 failed 映射为可重试（不丢任务）
+    await pool.execute("UPDATE media_jobs SET status='pending', next_attempt_at=0, updated_at=? WHERE status='processing'", [Date.now()]);
+    await pool.execute("UPDATE media_jobs SET status='retry', next_attempt_at=0 WHERE status='failed'");
 
     await importLegacySqlite();
     await migrateJson();
@@ -205,6 +212,7 @@ export async function setMeta(k: string, v: string) {
 
 // 一次性把旧的 SQLite 业务库导入 MySQL（用 meta 标记防重复；旧文件只拷贝不修改）
 async function importLegacySqlite() {
+    if (process.env.QQBOT_SKIP_LEGACY_IMPORT === "1") return; // 测试隔离：不读生产 SQLite
     if ((await rawGetMeta("imported:sqlite-bot-db")) === "1") return;
     const src = path.join(DATA, "bot.db");
     if (!fs.existsSync(src)) return; // 全新安装没有旧库：什么都不做（也不打标记）
@@ -390,6 +398,7 @@ async function importLegacySqlite() {
 
 // 一次性把旧的 JSON 存储导入库（用 meta 标记防重复；旧文件保留不删）
 async function migrateJson() {
+    if (process.env.QQBOT_SKIP_LEGACY_IMPORT === "1") return; // 测试隔离：不读生产 JSON 数据
     if ((await rawGetMeta("migrated:memory")) !== "1") {
         try {
             const dir = path.join(DATA, "sessions");
@@ -1024,14 +1033,23 @@ export async function flushMissed(): Promise<number> {
     }
 }
 
-// —— media_jobs：图片/文件任务的持久化队列（崩溃后可恢复，GPT 评审建议）——
-export async function addMediaJob(evt: any, msgKey: string, mediaType: string): Promise<{ inserted: boolean; id: number; error?: boolean }> {
+// —— media_jobs：图片/文件任务的持久化队列（状态机 pending/processing/retry/done/dead）——
+const MEDIA_MAX_ATTEMPTS = 5;
+const MEDIA_BACKOFF_MS = [15000, 30000, 60000, 120000, 300000];
+
+export async function addMediaJob(
+    evt: any,
+    msgKey: string,
+    mediaType: string,
+    sessionKey = "",
+    mediaPath: string | null = null
+): Promise<{ inserted: boolean; id: number; error?: boolean }> {
     try {
         await ready();
         const now = Date.now();
         const [info] = await pool.execute(
-            "INSERT IGNORE INTO media_jobs(msg_key, evt, media_type, status, created_at, updated_at) VALUES(?,?,?, 'pending', ?, ?)",
-            [msgKey, JSON.stringify(evt), mediaType === "file" ? "file" : "image", now, now]
+            "INSERT IGNORE INTO media_jobs(msg_key, evt, media_type, session_key, media_path, status, next_attempt_at, created_at, updated_at) VALUES(?,?,?,?,?, 'pending', 0, ?, ?)",
+            [msgKey, JSON.stringify(evt), mediaType === "file" ? "file" : "image", sessionKey || null, mediaPath || null, now, now]
         );
         const changes = Number((info as any).affectedRows || 0);
         let id = 0;
@@ -1047,34 +1065,73 @@ export async function addMediaJob(evt: any, msgKey: string, mediaType: string): 
     }
 }
 
-export async function markMediaJob(id: number, status: string, error = "") {
+// 原子认领：只有真正把 pending/retry 改成 processing 的执行器才处理该任务。
+export async function claimMediaJob(id: number, now = Date.now()): Promise<boolean> {
+    try {
+        await ready();
+        const [info] = await pool.execute(
+            "UPDATE media_jobs SET status='processing', attempts=attempts+1, updated_at=? WHERE id=? AND status IN ('pending','retry') AND (next_attempt_at=0 OR next_attempt_at<=?)",
+            [now, id, now]
+        );
+        return Number((info as any).affectedRows || 0) > 0;
+    } catch {
+        return false;
+    }
+}
+
+export async function completeMediaJob(id: number) {
     if (!id) return;
     try {
         await ready();
-        await pool.execute("UPDATE media_jobs SET status=?, last_error=?, updated_at=? WHERE id=?", [
-            status,
-            error ? String(error).slice(0, 300) : null,
-            Date.now(),
-            id
-        ]);
+        await pool.execute("UPDATE media_jobs SET status='done', last_error=NULL, updated_at=? WHERE id=?", [Date.now(), id]);
     } catch {
         /* ignore */
     }
 }
 
-export async function pendingMediaJobs(limit = 20): Promise<Array<{ id: number; evt: any; mediaType: string }>> {
+// 失败 -> 退避 retry；达到上限 -> dead（保留记录，不自动重试）
+export async function failMediaJob(id: number, error = ""): Promise<{ status: string; attempts: number; nextAttemptAt?: number }> {
+    try {
+        await ready();
+        const [rows] = await pool.execute("SELECT attempts FROM media_jobs WHERE id=?", [id]);
+        const row = (rows as any[])[0];
+        if (!row) return { status: "missing", attempts: 0 };
+        const attempts = Number(row.attempts || 0);
+        const err = error ? String(error).slice(0, 300) : null;
+        if (attempts >= MEDIA_MAX_ATTEMPTS) {
+            await pool.execute("UPDATE media_jobs SET status='dead', next_attempt_at=0, last_error=?, updated_at=? WHERE id=?", [err, Date.now(), id]);
+            return { status: "dead", attempts };
+        }
+        const delay = MEDIA_BACKOFF_MS[Math.min(attempts - 1, MEDIA_BACKOFF_MS.length - 1)];
+        const next = Date.now() + delay;
+        await pool.execute("UPDATE media_jobs SET status='retry', next_attempt_at=?, last_error=?, updated_at=? WHERE id=?", [next, err, Date.now(), id]);
+        return { status: "retry", attempts, nextAttemptAt: next };
+    } catch {
+        return { status: "error", attempts: 0 };
+    }
+}
+
+// 到期的媒体任务（pending 视为立即到期；retry 按 next_attempt_at）
+export async function dueMediaJobs(now: number, limit = 10): Promise<Array<{ id: number; evt: any; mediaType: string; sessionKey: string; mediaPath: string; attempts: number }>> {
     try {
         await ready();
         const [rows] = await pool.execute(
-            "SELECT id, evt, media_type FROM media_jobs WHERE status IN ('pending','processing') ORDER BY id LIMIT ?",
-            [limit]
+            "SELECT id, evt, media_type, session_key, media_path, attempts FROM media_jobs WHERE status IN ('pending','retry') AND (next_attempt_at=0 OR next_attempt_at<=?) ORDER BY id LIMIT ?",
+            [now, limit]
         );
-        const out: Array<{ id: number; evt: any; mediaType: string }> = [];
+        const out: any[] = [];
         for (const r of rows as any[]) {
             try {
-                out.push({ id: Number(r.id), evt: JSON.parse(r.evt), mediaType: String(r.media_type || "image") });
+                out.push({
+                    id: Number(r.id),
+                    evt: JSON.parse(r.evt),
+                    mediaType: String(r.media_type || "image"),
+                    sessionKey: String(r.session_key || ""),
+                    mediaPath: String(r.media_path || ""),
+                    attempts: Number(r.attempts || 0)
+                });
             } catch {
-                /* 损坏的任务直接跳过（保持原状态，人工处理） */
+                /* 损坏任务跳过（保持原状态，人工处理） */
             }
         }
         return out;
@@ -1083,41 +1140,110 @@ export async function pendingMediaJobs(limit = 20): Promise<Array<{ id: number; 
     }
 }
 
+// 启动时把"处理中"改回 pending（崩溃恢复），并返回改动行数
+export async function recoverMediaState(): Promise<number> {
+    try {
+        await ready();
+        const [info] = await pool.execute("UPDATE media_jobs SET status='pending', next_attempt_at=0, updated_at=? WHERE status='processing'", [Date.now()]);
+        return Number((info as any).affectedRows || 0);
+    } catch {
+        return 0;
+    }
+}
+
+export async function mediaStats() {
+    try {
+        await ready();
+        const [rows] = await pool.query("SELECT status, COUNT(*) c FROM media_jobs GROUP BY status");
+        const out: Record<string, number> = { pending: 0, processing: 0, retry: 0, done: 0, dead: 0 };
+        for (const r of rows as any[]) out[String(r.status)] = Number(r.c);
+        const d = new Date();
+        d.setHours(0, 0, 0, 0);
+        const [doneToday] = await pool.execute("SELECT COUNT(*) c FROM media_jobs WHERE status='done' AND updated_at>=?", [d.getTime()]);
+        out.doneToday = Number((doneToday as any[])[0]?.c || 0);
+        const [deadToday] = await pool.execute("SELECT COUNT(*) c FROM media_jobs WHERE status='dead' AND updated_at>=?", [d.getTime()]);
+        out.deadToday = Number((deadToday as any[])[0]?.c || 0);
+        return out;
+    } catch {
+        return { pending: 0, processing: 0, retry: 0, done: 0, dead: 0, doneToday: 0, deadToday: 0 };
+    }
+}
+
 // 每日逻辑备份：把各表导出成一个 JSON 文件（数据量很小；恢复时按表 INSERT 回去）。
 // 一致性：单个连接 + InnoDB 一致性快照事务，避免各表来自不同时间点。
 // 原子性：先写 .tmp，校验可解析且 SHA-256 一致，再替换正式文件（中途失败不毁旧备份）。
 export async function backupTo(file: string): Promise<boolean> {
     const tmp = file + ".tmp";
+    const prev = file + ".previous";
     let conn: any = null;
     try {
         await ready();
+        // 磁盘空间检查（备份写一半比没备份更糟）
+        try {
+            const st: any = (fs as any).statfsSync ? (fs as any).statfsSync(path.dirname(file)) : null;
+            if (st) {
+                const free = Number(st.bavail) * Number(st.bsize);
+                if (free < 512 * 1024 * 1024) throw new Error(`disk-low: 可用空间仅 ${(free / 1073741824).toFixed(2)}GB`);
+            }
+        } catch (e: any) {
+            if (String(e?.message || e).startsWith("disk-low")) throw e;
+        }
+
         conn = await pool.getConnection();
         await conn.query("START TRANSACTION WITH CONSISTENT SNAPSHOT");
         const tables: any = {};
+        const counts: Record<string, number> = {};
         for (const t of TABLES) {
             const [rows] = await conn.query(`SELECT * FROM \`${t}\``);
             tables[t] = rows;
+            counts[t] = rows.length;
         }
         await conn.commit();
 
         const body = JSON.stringify(tables);
         const hash = crypto.createHash("sha256").update(body).digest("hex");
-        const payload = { version: 2, at: Date.now(), database: dbFile, sha256: hash, tables };
+        const payload = { version: 3, at: Date.now(), database: dbFile, sha256: hash, counts, tables };
         fs.mkdirSync(path.dirname(file), { recursive: true });
         fs.writeFileSync(tmp, JSON.stringify(payload), "utf8");
 
+        // 重新读取临时文件：JSON 可解析、哈希一致、表齐全、计数一致
         const back = JSON.parse(fs.readFileSync(tmp, "utf8"));
         const h2 = crypto.createHash("sha256").update(JSON.stringify(back.tables)).digest("hex");
         if (h2 !== hash) throw new Error("backup sha256 mismatch");
-        try {
-            fs.unlinkSync(file);
-        } catch {
-            /* 无旧文件 */
+        for (const t of TABLES) {
+            if (!Array.isArray(back.tables?.[t])) throw new Error(`backup missing table ${t}`);
+            if (Number(back.counts?.[t]) !== back.tables[t].length) throw new Error(`backup count mismatch ${t}`);
         }
-        fs.renameSync(tmp, file);
+
+        // 发布：旧文件 -> .previous（失败则原样保留）；再 tmp -> 正式文件（失败则回滚 .previous）
+        if (fs.existsSync(file)) {
+            try {
+                if (fs.existsSync(prev)) fs.unlinkSync(prev);
+            } catch (e) {
+                throw new Error(`publish: 无法清理旧 .previous: ${String(e).slice(0, 80)}`);
+            }
+            try {
+                fs.renameSync(file, prev);
+            } catch (e) {
+                throw new Error(`publish: 无法移动旧备份: ${String(e).slice(0, 80)}`);
+            }
+        }
+        try {
+            fs.renameSync(tmp, file);
+        } catch (e) {
+            try {
+                if (!fs.existsSync(file) && fs.existsSync(prev)) fs.renameSync(prev, file);
+            } catch {
+                /* 至少 .previous 还在 */
+            }
+            throw new Error(`publish: 新备份替换失败: ${String(e).slice(0, 80)}`);
+        }
+        if (runtime.hasAlert("backup-failed")) runtime.clearAlert("backup-failed");
         return true;
     } catch (e) {
-        console.error("[db] backup failed:", String(e).slice(0, 160));
+        const msg = String(e).slice(0, 200);
+        console.error("[db] backup failed:", msg);
+        runtime.alert("backup-failed", "error", `备份失败：${msg}`);
         try {
             fs.unlinkSync(tmp);
         } catch {

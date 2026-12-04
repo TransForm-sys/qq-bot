@@ -71,6 +71,7 @@ function bootReceiver() {
 const cfg0 = store.load();
 await plugins.loadAll();
 const engine = createEngine();
+media.setDispatch(engine.handle);
 
 // 数据库启动预检：MySQL 不可用时尽早暴露（bot 会降级继续跑，恢复后自动补录记录）
 try {
@@ -119,8 +120,12 @@ startHeartbeat();
 // P1：启动后回放崩溃/重启遗留的未处理入站（过期不回、已发过不重复）
 setTimeout(() => {
     engine.replayStale().catch(() => {});
-    // 恢复崩溃前未完成的图片/文件任务（media_jobs）
-    media.replayPendingMedia(engine.handle);
+    // 恢复崩溃前未完成的图片/文件任务（media_jobs）：processing→pending + 调度到期任务。
+    // 依赖已就绪（db 初始化 / engine handle），但不阻塞接收器启动。
+    media.recoverMedia(engine.handle).catch((e) => {
+        runtime.alert("media-recover", "error", `媒体任务启动恢复失败：${String(e).slice(0, 140)}`);
+        console.error("[media] recover failed:", String(e).slice(0, 200));
+    });
 }, 8000);
 
 // P1.5：每 10 秒泵一次"到点可重试"的入站（LLM/网络临时故障的退避重试）
@@ -129,6 +134,8 @@ setInterval(() => {
     engine.pumpOutbox().catch(() => {});
     // 数据库恢复后把降级期间暂存在内存里的消息记录补录进 inbox
     db.flushMissed().catch(() => {});
+    // 媒体任务调度：到期 pending/retry 继续处理
+    media.pumpMedia().catch(() => {});
 }, 10000).unref?.();
 
 // P2：进程内统一健康巡检（每 60s）：QQ / 绑定 / 窗口 / 接收器 / 队列。

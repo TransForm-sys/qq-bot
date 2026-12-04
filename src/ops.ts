@@ -5,7 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { ROOT } from "./config.ts";
 import { runtime } from "./runtime.ts";
-import { backupTo, dailyStats } from "./db.ts";
+import { backupTo, dailyStats, mediaStats } from "./db.ts";
 import { runRestoreTest } from "./restore.ts";
 
 const BACKUP_DIR = path.join(ROOT, "data", "backups");
@@ -56,7 +56,14 @@ export async function runBackup() {
             const files = fs.readdirSync(BACKUP_DIR).filter((f) => /^bot-\d{4}-\d{2}-\d{2}\.json$/.test(f)).sort();
             while (files.length > KEEP_BACKUPS) {
                 const old = files.shift();
-                if (old) fs.unlinkSync(path.join(BACKUP_DIR, old));
+                if (old) {
+                    fs.unlinkSync(path.join(BACKUP_DIR, old));
+                    try {
+                        fs.unlinkSync(path.join(BACKUP_DIR, old + ".previous"));
+                    } catch {
+                        /* ignore */
+                    }
+                }
             }
         } catch {
             /* ignore */
@@ -75,6 +82,7 @@ export async function runReport() {
     try {
         const date = todayStr();
         const s = await dailyStats(midnightTs());
+        const m = await mediaStats();
         const mins = Math.round((Date.now() - runtime.startedAt) / 60000);
         const lines = [];
         lines.push(`# 运行日报 ${date}`);
@@ -82,6 +90,9 @@ export async function runReport() {
         lines.push(`- 进程 PID ${process.pid}，已运行 ${mins} 分钟`);
         lines.push(`- 今日收到 ${s.inboxIn} 条，成功回复 ${s.out} 条`);
         lines.push(`- 队列：待重试 ${s.retryNow}，失败 inbox=${s.failedIn} outbox=${s.outboxFailed}，死信=${s.outboxDead}`);
+        lines.push(
+            `- 媒体任务：pending=${m.pending} processing=${m.processing} retry=${m.retry} dead=${m.dead}，今日完成 ${m.doneToday}`
+        );
         lines.push(`- 累计：in=${runtime.counters.in} out=${runtime.counters.out} skip=${runtime.counters.skipped} err=${runtime.counters.errors}`);
         if (runtime.lastBackup) lines.push(`- 最近备份：${path.basename(runtime.lastBackup.file)}（${Math.round(runtime.lastBackup.size / 1024)}KB）`);
         if (s.topTargets.length) {

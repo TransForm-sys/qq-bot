@@ -3433,3 +3433,86 @@ v0.4.2 引入 `dead`（死信）与既有的 `uncertain`（发送中断、可能
 - `dropped` 是终态，WebUI 不提供“恢复”，需要时只能改库；
 - 重试 `uncertain` 仍可能造成对方收到重复消息（发送结果本身不可知），所以前端强制确认，默认建议先人工在 QQ 里核实；
 - 管理接口和配置接口一样，只要 token 配置了就需要 `x-token`。
+
+---
+
+## 51. 2026-12-04 可靠性修复（v0.4.5）：媒体状态机 / 备份安全发布 / 自动化回归
+
+### 51.1 任务书核对
+
+任务书为 GPT 生成（用户明确表示本人没有 Codex），按"在现有实现上补齐"执行。v0.4.2~v0.4.4 已完成：media_jobs 持久化、outbox dead/分段续发、备份一致性快照、每周恢复演练、WebUI 鉴权与发送队列人工处理。
+
+实际缺口（本轮修复）：
+
+- 媒体任务只有持久化记录，**没有 retry/dead 状态机、指数退避、原子认领、周期调度**；
+- 备份发布仍是"删除旧文件 → 改名 .tmp"，重命名失败会丢旧备份；
+- 没有可重复运行的自动化回归测试；
+- 图片候选没有显式生命周期日志；媒体统计未在 WebUI/Ops 展示。
+
+### 51.2 修改文件与内容
+
+- **`src/db.ts`**：`media_jobs` 增加 `session_key/media_path/next_attempt_at`（含兼容 ALTER）；新增 `claimMediaJob`（原子条件更新）、`completeMediaJob`、`failMediaJob`（退避/上限→dead）、`dueMediaJobs`、`recoverMediaState`、`mediaStats`；启动迁移 `processing→pending`、旧 `failed→retry`、`outbox attempts>=5→dead`；`backupTo` 改为安全发布（单连接一致性快照 → 计数/SHA-256 → 写 `.tmp` 并回读校验 → 旧文件转 `.previous` → 原子改名；失败保留旧文件并告警 `backup-failed`；备份前检查磁盘 <512MB 拒绝）；payload 升级 v3（增加 counts）；新增 `QQBOT_SKIP_LEGACY_IMPORT` 仅用于测试隔离。
+- **`src/media.ts`**：改为"先落库再调度"；`enqueue*` 只建任务并触发 `pumpMedia`；`pumpMedia` 走 `dueMediaJobs → claimMediaJob → 处理 → complete/fail`；`recoverMedia` 做崩溃恢复并调度；`setDispatch` 绑定 engine；描述失败**抛出**进入 retry（不再失败当成功）；dispatch 未就绪时任务失败而非静默；内存集合（seenBase/handledAt/claimedFiles）容量/TTL 清理。
+- **`src/index.ts`**：engine 创建后 `media.setDispatch`；启动 8s 后 `recoverMedia`（失败告警、不阻塞接收器）；10s 周期 `pumpMedia`。
+- **`src/guard.ts`**：巡检加入媒体统计；`dead>0` 告警 `guard-media-dead`。
+- **`src/ops.ts`**：日报增加媒体统计行；清理旧备份时同时清理对应 `.previous`。
+- **`src/webui.ts` / `webui/app.js`**：`GET /api/outbox` 附带 `media` 统计；发送队列页顶部显示 pending/processing/retry/dead/今日完成。
+- **`src/recv-image-watch.ts`**：候选生命周期 Map（首次发现/已处理/歧义丢弃/过期清理与日志；2×扫描窗口淘汰）；保持 90s 扫描窗口 > 45s 孤儿超时。
+- **`src/restore.ts`**：`runRestoreTest({file,targetDb})` 支持测试隔离；其余逻辑不变。
+- **`tests/reliability.test.mjs`（新）**：13 项自动化测试（见 51.4）。
+- **`package.json/lock`**：v0.4.5，新增 `test:reliability`。
+- **`README.md` / `OFFLINE-RISKS.md` / `RECOVERY.md`**：同步媒体状态机、备份 `.previous`、恢复手册与测试命令。
+
+### 51.3 数据库迁移（兼容旧库，可重复执行）
+
+1. `ALTER TABLE media_jobs ADD session_key/media_path/next_attempt_at`（重复列错误忽略）；
+2. `media_jobs.processing → pending`（崩溃恢复，`next_attempt_at=0`）；
+3. `media_jobs.failed → retry`（旧失败任务保留并允许一次重试，不丢任务）；
+4. `outbox.failed AND attempts>=5 → dead`（既有逻辑，保留）；
+5. 备份 payload `version 3` 增加 `counts`；恢复演练兼容 v1/v2（无 sha 则跳过哈希校验）；
+6. 不删除/清空 inbox、outbox、memory、kv、image_seen、media_jobs 任何行；不改动 SQLite 导入逻辑（仅新增测试用跳过开关）。
+
+### 51.4 自动化测试
+
+命令：`npm run test:reliability`（需 `MYSQL_ROOT_PASSWORD` + `QQBOT_DB_PASSWORD`；自动创建 `qqbot_test_*` 临时库、授权、结束 DROP；不连接生产库）。
+
+覆盖 13 项，全部通过：
+
+- 媒体：入队去重 + 会话上下文；原子认领；**并发认领仅一个赢家**；失败→退避→到期；5 次→dead 且永不 due；processing 崩溃→pending→重新认领；
+- Outbox：dead 终态不再 due；uncertain 不自动重发；分段进度在失败后保留；
+- 备份：一致性快照 + v3 + SHA + counts；替换后 `.previous` 保留上一份有效备份；tmp 写入失败（EISDIR 注入）时旧备份不变；
+- 恢复演练：导入临时库成功并清空；篡改备份被 `sha256-mismatch` 拒绝。
+
+原始测试 `node tools/test-plain.mjs` 也通过（markdown 拍平 11 项）。
+
+### 51.5 验收对照
+
+| 项目 | 结果 |
+|---|---|
+| 媒体启动恢复 / processing 恢复 | ✅ 启动 `recoverMedia` + 迁移 |
+| 失败重试 / 死信 | ✅ 15/30/60/120/300s，5 次→dead |
+| 去重 / 并发认领 | ✅ msg_key 唯一 + `UPDATE ... WHERE status IN (...)` |
+| 会话隔离 | ✅ 任务保存 evt/session_key；歧义丢弃 |
+| 备份一致性与替换安全 | ✅ 快照 + `.tmp` 校验 + `.previous` + 原子改名 |
+| 恢复演练独立库 | ✅ `qqbot_restore`（测试用独立库） |
+| 图片孤儿 / 内存集合 | ✅ 终态日志 + 2×窗口清理 + 容量/TTL |
+| Outbox 回归 | ✅ 13 项测试覆盖 |
+| WebUI 回归 | ⚠️ 认证/SSE 代码未改动；本环境无浏览器自动化，未做自动化点击测试 |
+| 文档 | ✅ README / OFFLINE-RISKS / RECOVERY / HANDOFF |
+
+### 51.6 未完成 / 已知限制
+
+- 插件同步死循环（R-74）仍需 Worker 隔离，本轮未做；
+- 128 字 toast 截断仍未解决（QQ 源头限制）；
+- 媒体 `dead` 暂无 WebUI 手动重试按钮（只有统计与告警）；
+- 备份"重命名失败"未做故障注入（tmp 写失败已注入；重命名回滚路径为代码评审）；
+- 恢复演练只验证"可导入且计数一致"，不自动切换线上库；
+- 无 TypeScript 工具链（无 tsc/tsconfig，依赖 Node 原生 type-stripping）；以模块导入检查 + 运行时测试代替类型检查。
+
+### 51.7 版本
+
+**v0.4.5**。Release Notes：
+- 媒体任务持久状态机（重试/退避/死信/原子认领/崩溃恢复）+ guard/日报/WebUI 统计；
+- 备份安全发布（`.previous` 保护、SHA-256/计数校验、磁盘检查、失败告警）；
+- 图片候选生命周期日志与清理；
+- 新增 13 项可靠性自动化回归测试（临时库，不碰生产数据）。

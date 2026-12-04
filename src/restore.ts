@@ -23,11 +23,16 @@ export function latestBackup(): string | null {
     }
 }
 
-export async function runRestoreTest(): Promise<{ ok: boolean; file?: string; detail?: string; counts?: Record<string, number> }> {
+export async function runRestoreTest(opts: { file?: string; targetDb?: string } = {}): Promise<{
+    ok: boolean;
+    file?: string;
+    detail?: string;
+    counts?: Record<string, number>;
+}> {
     if (running) return { ok: false, detail: "busy" };
     running = true;
     try {
-        const file = latestBackup();
+        const file = opts.file || latestBackup();
         if (!file) {
             runtime.action("restore-test", false, "没有备份文件");
             return { ok: false, detail: "no-backup" };
@@ -45,7 +50,7 @@ export async function runRestoreTest(): Promise<{ ok: boolean; file?: string; de
         }
         const tables = payload?.tables || {};
         const cfg = store.get()?.db || {};
-        const target = String(cfg.restoreDatabase || "qqbot_restore");
+        const target = String(opts.targetDb || cfg.restoreDatabase || "qqbot_restore");
         const connCfg = getDbConfig();
         let conn: any;
         try {

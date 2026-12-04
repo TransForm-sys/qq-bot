@@ -1508,11 +1508,15 @@ async function loadOutbox(view) {
     return;
   }
   const items = r.items || [];
+  const media = r.media || {};
   view.innerHTML = `
     <div class="card">
       <div class="card-hd"><h3>发送队列（死信 / 待确认）</h3>
         <span class="sub">死信 ${r.counts.dead} · 待确认 ${r.counts.uncertain}</span>
         <div class="grow"></div><button class="btn sm ghost" id="ob-refresh">刷新</button>
+      </div>
+      <div class="small dim" style="padding:0 14px 6px">
+        媒体任务：待处理 ${media.pending || 0} · 处理中 ${media.processing || 0} · 重试 ${media.retry || 0} · 死信 ${media.dead || 0} · 今日完成 ${media.doneToday || 0}
       </div>
       <div class="small dim" style="padding:0 14px 10px">
         死信 = 多次发送失败已停止自动重试；待确认 = 发送过程中进程崩溃，可能已经发出（重试有重复风险）。不需要时点“标记已处理”。
