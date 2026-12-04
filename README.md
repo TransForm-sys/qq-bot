@@ -20,6 +20,7 @@
 - **窗口自愈**：改分辨率 / QQ 重启后 PID 变化会让绑定失效——guard 每 60s 只读扫描 QQ 主窗口（session 1），失效时自动重绑 `data/bot-pid.txt`；窗口被意外摆回前台时自动收回（QQ 只有后台/最小化才弹通知）。发送链路遇到绑定失效也会先自动重找一次。所有 UI 脚本使用 **per-monitor v2 DPI 感知**，改分辨率/缩放后点击与截图坐标不会漂
 - **长期记忆**：私聊里明确说过的个人信息 / 偏好记入 MySQL，跨上下文窗口仍记得（内置插件 `long-memory`；群聊不启用，避免多人串事实）
 - **媒体独立队列**：看图 / 读文件在独立队列里做，完成后合成文本回主链——不阻塞其它消息；图片"通知/缩略图"两通道自动去重。任务持久化在 `media_jobs`（pending→processing→done；失败按 15/30/60/120/300s 退避、最多 5 次；超限 `dead` 并告警；崩溃遗留 `processing` 启动时重新排队；认领是数据库原子条件更新，两个执行器不会同时处理同一任务）。调度链**禁止自等待**（公开 `pumpMedia` 只追加内部实现，链内绝不 await 它）；图片识别失败不写成功去重，只有合成事件可靠落库后才记 `image_seen`——失败可以真正重试，成功不会重复派发
+- **长消息取全文（`receive: "notify+full"`）**：通知当门铃；正文达到阈值（默认 100 字）时用 S26 协议打开会话 → **自动识别最后一条对方气泡**（截图找浅蓝背景边界，不依赖固定坐标）→ 点击气泡 + Ctrl+C 复制 → 按预览锚点截取全文替换 `evt.text`。失败自动回退到前 128 字并沿用"请分两条发"提示；取全文与发送共用一把 UI 锁，默认等用户空闲 5s、最长 30s，不阻塞其它任务
 - **运维自愈**：每日逻辑备份业务库（`data/backups/bot-YYYY-MM-DD.json`，留 7 份；先写 `.tmp` 校验、旧文件转 `.previous`、原子替换——失败不毁旧备份）+ 每日运行报告（`data/reports/`）；**每周恢复演练**（自动在正式 `.json` / `.previous` / `.tmp` 中挑选最新且校验通过的备份，导入 `qqbot_restore` 临时库，校验 SHA-256 / 逐表行数 / MAX(id) 后清空，失败告警）；开机自启 / 心跳 / 告警 / WebUI 监控已具备；**心跳看门狗**（计划任务，每 2 分钟）在进程丢失 / 多实例 / 心跳停写 210s 时自动重启，覆盖睡眠唤醒后的假死；日志超 5MB 自动轮转
 
 ---
@@ -217,6 +218,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\install-autostart.ps1
   "models": { "default": "deepseek/deepseek-flash", "temperature": 0.8, "maxTokens": 512, "historyTokens": 3000 },
   "providers": [ { "id": "deepseek", "kind": "openai", "baseURL": "https://api.deepseek.com/v1", "apiKey": "sk-...", "models": ["deepseek-flash"] } ],
   "search": { "enabled": true, "provider": "auto", "maxRounds": 2, "maxCalls": 3 },
+  "fullText": { "threshold": 100, "maxChars": 2000, "idleMs": 5000, "maxWaitMs": 30000, "clickPoint": [0.5, 0.45] },
   "webui": { "port": 8787, "host": "127.0.0.1", "token": "" },
   "db": { "host": "127.0.0.1", "port": 3306, "user": "qqbot", "password": "<bot密码>", "database": "qqbot", "restoreDatabase": "qqbot_restore" }
 }
@@ -310,7 +312,7 @@ HANDOFF.md            开发全过程记录（踩坑日记，最有信息量的�
 1. **独占桌面**：发送要抢前台、移动鼠标、模拟按键。机器人运行的这台机器不能同时给人用。用虚拟机最省心。
 2. **必须最小化窗口**：QQ 窗口在前台或已隐藏时**不会**产生系统通知，机器人就收不到消息。
 3. **必须跑在交互式会话（session 1）**：服务 / SSH / session 0 里看不到桌面窗口、`SendInput` 无效；用登录后启动或交互式计划任务。
-4. **长消息会被截断**：Windows toast 正文被 QQ 截到约 **128 字**（payload 实测只有标题 9 字 + 正文 128 字，无隐藏全文字段）。短消息正常；超长消息只能拿到前 128 字。已做**疑似截断提示**（`reply.truncationHint`，默认开）：当正文较长且句子明显中断时，提示模型不要猜测缺失内容、请对方分两条发。UI Automation 实测读不到 QQ 聊天气泡（无障碍树不可用）；"截图+视觉转写"是后续候选，目前未实现。
+4. **长消息会被截断（可选取全文）**：Windows toast 正文被 QQ 截到约 **128 字**（payload 实测只有标题 + 128 字正文，无隐藏全文字段）。默认 `receive: "notify"` 只能拿到前 128 字，此时会做**疑似截断提示**（`reply.truncationHint`，请对方分两条发）。切到 `receive: "notify+full"` 可对长消息回窗口复制全文：会抢前台（默认等 5s 空闲）、依赖 QQ 当前主题/布局（气泡自动识别，失败回退比例点）、复制内容可能包含相邻消息（用预览锚点截取）；任一步失败都按预览继续，不会卡死。
 5. **QQ 版本敏感**：窗口结构、控件名、toast 格式都可能随版本变。出问题先跑 `doctor.ps1`，再对照 `HANDOFF.md`。
 6. **不要手动最大化 QQ 窗口再离开**：watchdog 会在几分钟内重新最小化，这期间发送可能失败。
 7. **图片有边界**：多人同时发图可能串会话；表情走 `Emoji` 目录；"图里套图"只能看到文字。

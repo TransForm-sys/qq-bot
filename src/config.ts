@@ -14,6 +14,20 @@ export const DEFAULT_CONFIG = {
     storagePath: "",
     receive: "notify",
     receiveIntervalMs: 1500,
+    // 全文补齐（接收侧）：toast 只带前 ~128 字，超过 threshold 的消息回聊天窗口
+    // 用 Ctrl+A/Ctrl+C 把整条复制出来。是"通知当门铃 + UI 取全文"的组合链路。
+    fullText: {
+        // 预览长度 >= 这个值就认为可能被截断（128 是 QQ toast 的实测上限，留余量）
+        threshold: 100,
+        // 一次最多取多少字（多了也别塞给模型，historyTokens 会爆）
+        maxChars: 2000,
+        // 抢前台前等用户空闲多久（0 = 不等，立刻抢——不建议）
+        idleMs: 5000,
+        // 最多等多久就放弃补全，按预览回（0 = 不限，不推荐）
+        maxWaitMs: 30000,
+        // 点进消息区的窗口内比例坐标；图像气泡会被打开成大图，靠 Esc 收掉
+        clickPoint: [0.5, 0.62]
+    },
     botName: "",
     personaFile: "persona.md",
     reply: {
@@ -127,8 +141,19 @@ function migrate(raw) {
 }
 
 function normalize(cfg) {
-    cfg.receive = cfg.receive === "db" ? "db" : "notify";
+    // notify       = 只读通知中心（快、零打扰，正文可能截断）
+    // notify+full  = 通知当门铃 + UI 复制取全文（长消息才触发）
+    // db           = nt_msg.db 解密（需要密钥，当前未激活）
+    cfg.receive = ["db", "notify+full"].includes(cfg.receive) ? cfg.receive : "notify";
     cfg.receiveIntervalMs = clampInt(cfg.receiveIntervalMs, 300, 60000, 1500);
+    const ft = cfg.fullText || {};
+    cfg.fullText = {
+        threshold: clampInt(ft.threshold, 0, 8000, 100),
+        maxChars: clampInt(ft.maxChars, 200, 20000, 2000),
+        idleMs: clampInt(ft.idleMs, 0, 3600000, 5000),
+        maxWaitMs: clampInt(ft.maxWaitMs, 0, 3600000, 30000),
+        clickPoint: clampPair(ft.clickPoint, 0, 1, [0.5, 0.62])
+    };
     cfg.providers = (Array.isArray(cfg.providers) ? cfg.providers : []).map((p, i) => ({
         id: String(p.id || `p${i}`),
         name: String(p.name || p.id || `provider-${i}`),

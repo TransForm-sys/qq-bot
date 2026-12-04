@@ -81,5 +81,15 @@
     "password": "",
     "database": "qqbot",
     "restoreDatabase": "qqbot_restore"
+  },
+  "fullText": {
+    "threshold": 100,
+    "maxChars": 2000,
+    "idleMs": 5000,
+    "maxWaitMs": 30000,
+    "clickPoint": [
+      0.5,
+      0.45
+    ]
   }
 }

@@ -5,6 +5,7 @@ import { ROOT, store } from "./config.ts";
 import { createEngine } from "./engine.ts";
 import { startReceiver } from "./recv-db.ts";
 import { startNotifyReceiver } from "./recv-notify.ts";
+import { startFullTextReceiver } from "./recv-fulltext.ts";
 import { startImageWatcher } from "./recv-image-watch.ts";
 import { seedFromLog } from "./inbound-context.ts";
 import { plugins } from "./plugins.ts";
@@ -55,8 +56,8 @@ let receiverSig = "";
 
 function bootReceiver() {
     const cfg = store.get();
-    const mode = cfg.receive === "db" ? "db" : "notify";
-    const fn = mode === "notify" ? startNotifyReceiver : startReceiver;
+    const mode = cfg.receive === "db" ? "db" : cfg.receive === "notify+full" ? "notify+full" : "notify";
+    const fn = mode === "db" ? startReceiver : mode === "notify+full" ? startFullTextReceiver : startNotifyReceiver;
     try {
         receiver = fn(live, (evt) => engine.handle(evt));
         runtime.receiver = { mode, startedAt: Date.now() };

@@ -135,6 +135,16 @@ powershell -File tools\ui-rect.ps1     # 必须输出 4 个数字，形如 245 2
 - 每周自动恢复演练结果在 `/api/state` 的 `restoreLast` / 日报里；手动执行：`node tools\restore-test.mjs`；
 - 可靠性回归：`npm run test:reliability`（20 项；需要 `MYSQL_ROOT_PASSWORD` 与 `QQBOT_DB_PASSWORD`，只建临时库并自动清理）。
 
+### 3.6 长消息取全文（notify+full）不工作
+
+- 先确认 `receive` 是 `notify+full`（WebUI「回复节奏 → 接收方式」，或 config.json）；`notify` 模式本来就只有前 128 字。
+- 日志里出现 `[fulltext] 取全文失败/复制到了 0 字`：
+  1. 确认 QQ 窗口能被正常前台化（`tools\ui-rect.ps1` 应输出 L T W H）；
+  2. 运行标定：`node src\fulltext.ts --probe "会话名"`（交互式终端/计划任务），看 `data\ui\probe-copy.txt` 是否为空——空说明点击点没选中消息；
+  3. 调大 `fullText.idleMs`（等用户更久）或临时把 `clickPoint` 改成 `[0.5,0.45]`；
+  4. 仍不行就切回 `notify`：长消息会按预览回复并提示对方分两条发，不影响其它功能。
+- 取全文本质上要抢前台，**不要**在用户正在这台机器上打字时开 `notify+full`（VM 专用场景最合适）。
+
 ---
 
 ## 4. 窗口恢复的边界（重要）

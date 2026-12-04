@@ -244,7 +244,7 @@ export function createEngine() {
                     persona() +
                     (searchOn ? "\n\n" + SEARCH_NOTE : "") +
                     // 疑似被 128 字 toast 预览截断时，给模型一个"不要瞎猜"的提示（不改收到的内容）
-                    (cfg.reply?.truncationHint !== false && suspectTruncated(evt.text) ? "\n\n" + TRUNCATION_NOTE : "")
+                    (cfg.reply?.truncationHint !== false && !evt.fullTextMs && suspectTruncated(evt.text) ? "\n\n" + TRUNCATION_NOTE : "")
             },
             ...prior,
             { role: "user", content: userLine }

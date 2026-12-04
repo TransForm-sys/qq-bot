@@ -119,6 +119,8 @@ const MIN_CHANGED_PX = 90;
 let chain = Promise.resolve();
 let lastTarget = null;
 let lastPid = "";
+// 取全文复制的临时文件（UTF-8；stdout 走 OEM 代码页会把中文搞乱）
+const CLIP_OUT = path.join(root, "data", "ui", "clip.txt");
 
 // QQ 重启后 pid 会变，之前的"会话已打开"假设全部失效 —— 必须清掉 lastTarget，
 // 否则会直接把回复粘贴进当前碰巧打开的另一个会话。
@@ -241,11 +243,8 @@ async function gateOnce() {
     return { idle, fg };
 }
 
-async function waitForIdleGate() {
-    const cfg = store.get();
-    const idleMs = cfg.reply?.sendIdleMs ?? 0;
+async function waitForGate(idleMs, maxWait, label) {
     if (!idleMs) return; // 闸门关闭
-    const maxWait = cfg.reply?.sendMaxWaitMs ?? 0;
     const t0 = Date.now();
     let waited = false;
     for (;;) {
@@ -253,26 +252,32 @@ async function waitForIdleGate() {
         try {
             g = await gateOnce();
         } catch (e) {
-            // 闸门脚本自己出错不应该拦住发送（否则一个脚本 bug 会让 bot 永久哑掉）
+            // 闸门脚本自己出错不应该拦住发送/复制（否则一个脚本 bug 会让 bot 永久哑掉）
             console.log("[send] 空闲检测失败，跳过闸门:", String(e).slice(0, 120));
             return;
         }
         if (g.fg || g.idle >= idleMs) {
-            if (waited) console.log(`[send] 闸门放行（idle=${Math.round(g.idle / 1000)}s fg=${g.fg}）`);
+            if (waited) console.log(`[send] 闸门放行（${label} idle=${Math.round(g.idle / 1000)}s fg=${g.fg}）`);
             return;
         }
         if (maxWait > 0 && Date.now() - t0 >= maxWait) {
             const human = maxWait < 60000 ? `${Math.round(maxWait / 1000)} 秒` : `${Math.round(maxWait / 60000)} 分钟`;
-            runtime.alert("send-forced", "warn", `用户一直在用电脑，等了 ${human} 仍未空闲，已强行发送`);
-            console.log(`[send] 闸门超时（${human}），强行发送`);
+            const code = label === "发送" ? "send-forced" : "fulltext-forced";
+            runtime.alert(code, "warn", `用户一直在用电脑，等了 ${human} 仍未空闲，已强行${label}`);
+            console.log(`[send] 闸门超时（${human}），强行${label}`);
             return;
         }
         if (!waited) {
             waited = true;
-            console.log(`[send] 用户正在用电脑（idle=${Math.round(g.idle / 1000)}s），排队等待空闲…`);
+            console.log(`[send] 用户正在用电脑（idle=${Math.round(g.idle / 1000)}s），排队等待空闲（${label}）…`);
         }
         await sleep(5000);
     }
+}
+
+async function waitForIdleGate() {
+    const cfg = store.get();
+    return waitForGate(cfg.reply?.sendIdleMs ?? 0, cfg.reply?.sendMaxWaitMs ?? 0, "发送");
 }
 
 async function click(r, ratio, double = false) {
@@ -561,6 +566,155 @@ function clearSendAlerts() {
     for (const code of ["send-no-chat", "send-no-input", "send-unconfirmed", "send-retry", "send-retried", "send-forced"]) {
         runtime.clearAlert(code);
     }
+}
+
+// 自动定位"最后一条对方消息气泡"的点击点：
+// 截全窗 -> 找最下方一条从左半区开始的浅蓝气泡背景 -> 点它的中心。
+// 这样窗口被拖动/缩放后也不依赖固定比例；识别失败再退回比例点。
+function isBubblePixel(r, g, b) {
+    // QQNT 浅色主题下，对方气泡背景实测约 rgb(204,235,255)；排除白色背景与深色文字
+    return b >= 240 && g >= 220 && r >= 170 && r <= 225 && b - r >= 25;
+}
+
+async function findCopyPoint(r) {
+    const dir = path.join(root, "data", "ui");
+    fs.mkdirSync(dir, { recursive: true });
+    const abs = path.join(dir, "copy-area.bmp");
+    try {
+        await ps("ui-probe.ps1", ["-X", String(r.l), "-Y", String(r.t), "-W", String(r.w), "-H", String(r.h), "-Out", abs]);
+        const img = readBmp(fs.readFileSync(abs));
+        const w = img.width;
+        const h = img.height;
+        const x0 = Math.floor(w * 0.32);
+        const x1 = Math.floor(w * 0.97);
+        // 从输入框上方开始向上找：最下面的宽气泡就是最后一条消息
+        for (let y = Math.floor(h * 0.72); y >= Math.floor(h * 0.05); y--) {
+            let runStart = -1;
+            let runLen = 0;
+            let bestStart = -1;
+            let bestLen = 0;
+            for (let x = x0; x < x1; x++) {
+                const i = (y * w + x) * 3;
+                const rr = img.rgb[i];
+                const gg = img.rgb[i + 1];
+                const bb = img.rgb[i + 2];
+                if (isBubblePixel(rr, gg, bb)) {
+                    if (runStart < 0) runStart = x;
+                    runLen += 1;
+                    if (runLen > bestLen) {
+                        bestLen = runLen;
+                        bestStart = runStart;
+                    }
+                } else {
+                    runStart = -1;
+                    runLen = 0;
+                }
+            }
+            // 从左半区开始（对方消息），且足够宽，才认为是目标气泡
+            if (bestLen >= w * 0.08 && bestStart >= 0 && bestStart < w * 0.6) {
+                const spanStart = bestStart;
+                const spanEnd = bestStart + bestLen;
+                // 从最底一行向上求同一气泡的顶部（容忍文字像素造成的小缺口）
+                let top = y;
+                let gap = 0;
+                for (let yy = y - 1; yy >= Math.floor(h * 0.05); yy--) {
+                    let c = 0;
+                    for (let x = spanStart; x < spanEnd; x++) {
+                        const i = (yy * w + x) * 3;
+                        if (isBubblePixel(img.rgb[i], img.rgb[i + 1], img.rgb[i + 2])) c++;
+                    }
+                    if (c / Math.max(1, spanEnd - spanStart) >= 0.08) {
+                        top = yy;
+                        gap = 0;
+                    } else {
+                        gap += 1;
+                        if (gap >= 5) break;
+                    }
+                }
+                const cx = Math.round((spanStart + spanEnd) / 2);
+                const cy = Math.round((top + y) / 2);
+                const point = { l: r.l + cx, t: r.t + cy };
+                console.log(`[send] 自动定位气泡 point=${point.l},${point.t} bubble=${spanStart}-${spanEnd} y=${top}-${y}`);
+                return point;
+            }
+        }
+    } catch (e) {
+        console.log("[send] 自动定位气泡失败，使用比例点:", String(e).slice(0, 120));
+    }
+    // 兜底交给调用方（点消息区中心，实测比 0.62 更稳）
+    console.log("[send] 未识别到气泡");
+    return null;
+}
+
+// ── 取全文（接收侧）────────────────────────────────────────────────────────
+// toast 只有前 128 字，长消息必须回聊天窗口把整条复制出来。
+// 复用同一把 UI 锁：读消息和发消息都要抢前台，串行化才不会互相踩，
+// 也不会出现"发到一半被 Ctrl+A 选走"这种灾难。
+async function doCopy(target, point, openUrl) {
+    const cfg = store.get();
+    // 读消息比发消息更急：阈值/等待都更短；超时就放弃补全、按预览继续。
+    // 手工标定（--probe）时直接跳过闸门：人就在旁边，等着反而碍事。
+    const probe = process.env.QQBOT_PROBE_ONLY === "1";
+    await waitForGate(probe ? 0 : cfg.fullText?.idleMs ?? 0, probe ? 0 : cfg.fullText?.maxWaitMs ?? 0, "读消息");
+    const pid = currentPid();
+    if (pid !== lastPid) {
+        lastTarget = null; // QQ 重启后"会话已打开"的假设失效
+        lastPid = pid;
+    }
+    const r = await rect();
+    const already = lastTarget === target && (await chatOpen(r));
+    if (!already) {
+        lastTarget = null;
+        // S26：有协议直达 URL 就先用它一步打开会话，跳过搜索/双击（与发送同一条路，坐标无关）
+        let opened = false;
+        if (openUrl) {
+            try {
+                await openByUrl(openUrl);
+                await sleep(550);
+                opened = await chatOpen(r);
+            } catch (e) {
+                console.log("[send] 取全文协议打开失败，回退搜索:", String(e?.message || e).slice(0, 120));
+            }
+        }
+        if (!opened && !(await openChat(r, target))) throw new Error(`COPY_NO_CHAT target=${target}`);
+        lastTarget = target;
+    }
+    fs.mkdirSync(path.dirname(CLIP_OUT), { recursive: true });
+    let x;
+    let y;
+    if (point) {
+        x = Math.round(r.l + r.w * (Number(point[0]) || 0.5));
+        y = Math.round(r.t + r.h * (Number(point[1]) || 0.45));
+    } else {
+        // 刚打开会话时内容可能还没渲染完：多截几次图再判断
+        await sleep(450);
+        let p = null;
+        for (let i = 0; i < 3 && !p; i++) {
+            p = await findCopyPoint(r);
+            if (!p) await sleep(350);
+        }
+        if (!p) {
+            console.log("[send] 气泡识别失败，使用中心兜底点");
+            p = { l: r.l + Math.round(r.w * 0.5), t: r.t + Math.round(r.h * 0.45) };
+        }
+        x = p.l;
+        y = p.t;
+    }
+    // 点击消息气泡 -> QQ 会选中该消息，Ctrl+C 复制（QQNT 不支持 Ctrl+A 全选）
+    await ensureFocus();
+    const out = await ps("ui-copy.ps1", ["-Out", CLIP_OUT, "-X", String(x), "-Y", String(y), "-Esc"], true);
+    try {
+        return fs.readFileSync(CLIP_OUT, "utf8");
+    } catch {
+        throw new Error(`COPY_NO_FILE ${out}`);
+    }
+}
+
+// 返回整段复制的纯文本（可能包含目标消息前后的上下文，由调用方按锚点截取）
+export function copyLatest(target, point, openUrl) {
+    const job = chain.then(() => doCopy(target, point, openUrl));
+    chain = job.catch(() => {});
+    return job;
 }
 
 // 串行化所有发送，避免 UI 竞态

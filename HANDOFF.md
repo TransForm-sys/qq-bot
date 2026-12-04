@@ -3621,3 +3621,38 @@ v0.4.2 引入 `dead`（死信）与既有的 `uncertain`（发送中断、可能
 - **UIA 不可用**已由实验排除；nt_msg.db 解密路线（需重新提取密钥、版本敏感）不推荐。
 
 > 一句话：**128 字截断本身暂时拿不到全文，但从"静默理解错"升级为"礼貌请对方补全"；取全文的两条路里 UIA 已实测不可行，截图+视觉待评估。**
+
+---
+
+## 54. 2026-12-04 长消息取全文（notify+full）：从 dsh 方案移植到当前分支
+
+### 54.1 来源与移植策略
+
+- dsh 在 11 月旧快照（`Documents/project/qq-bridge/qq-bot`，MySQL 迁移前）上实现了 `notify+full`。旧树与本项目已分叉（MySQL、媒体队列、死信、看门狗等），**不能整包覆盖**。
+- 本轮把该功能移植到当前 v0.4.7 代码：
+  - 新增 `src/fulltext-core.ts`（纯逻辑：`needsFullText`/`extractFull`，可单测）、`src/fulltext.ts`（取全文编排 + CLI 标定）、`src/recv-fulltext.ts`（接收器串行包装）、`tools/ui-copy.ps1`（点击消息 + Ctrl+C + UTF-8 落盘 + 恢复剪贴板）。
+  - `src/send-ui.ts`：新增 `copyLatest`（与发送共用同一把 UI 链/空闲闸门）；**自动气泡定位**（见 54.2）；S26 协议直达打开会话；`waitForGate` 泛化，发送/读消息共用。
+  - `src/config.ts`：`receive` 增加 `notify+full`；新增 `fullText`（threshold/maxChars/idleMs/maxWaitMs/clickPoint）。
+  - `src/index.ts`：接收器映射 `notify+full → startFullTextReceiver`。
+  - `src/engine.ts`：`fullTextMs` 存在时不再追加"疑似截断"提示（避免全文已取到还让对方分段）。
+  - `webui/app.js`：接收方式下拉、全文补齐参数卡片、状态胶囊。
+  - 测试：`tests/fulltext.test.mjs`（5 项纯函数）；`test:reliability` 覆盖整个 `tests/`。
+
+### 54.2 标定实验（VM，真实 QQ 9.9.37）
+
+- **Ctrl+A 不可用**：在消息区点击后按 Ctrl+A/Ctrl+C 复制为空（QQNT 不支持全选聊天记录）。
+- **拖选只拿可见部分**：鼠标拖选 + Ctrl+C 得到 847 字（长消息超出可视区被截断）。
+- **点击气泡 + Ctrl+C 可用**：点击长消息气泡后 Ctrl+C 得到 951 字（包含目标消息及少量前文），按预览锚点截取后 **128 → 919 字**。
+- **自动找点**：截全窗，识别对方气泡背景色（浅色主题实测 `rgb(204,235,255)`），求最下方左侧气泡的上下边界，点**气泡中心**；窗口被拖动/缩放后无需重新标定。识别失败时依次尝试 `[0.42,0.55] / [0.42,0.68] / [0.5,0.45]` 比例点，仍失败则回退预览。
+- **S26 打开会话**：取全文也用 `ntqq-notification://…` 协议直达，避免搜索框/首条结果的坐标依赖；打不开才回退搜索。
+- 验证结果：自动点（`usedPoint=null`）复制 951 → 全文 919；`tests/` 全量 **30 项通过**（媒体/Outbox/备份/恢复/截断/取全文）。
+
+### 54.3 行为与边界
+
+- 仅在 `receive: "notify+full"` 且预览 ≥ `threshold` 时触发；与发送共用 UI 链，默认等用户空闲 5s，最多 30s；失败按预览继续并告警 `fulltext-failed`。
+- 会抢前台、改变已读状态、复制内容可能包含相邻消息（锚点截取 + maxChars 限制），复制后恢复用户剪贴板；剪贴板文本落 `data/ui/clip.txt`（data 已 gitignore）。
+- 群聊若 `evt.peerUin` 不可用则退化为搜索打开；坐标/主题变化由自动识别 + 比例兜底覆盖。
+
+### 54.4 版本
+
+**v0.4.8**：新增 `notify+full` 长消息取全文链路（S26 + 自动气泡定位 + 点击复制 + 锚点提取），默认接收模式仍为 `notify`。

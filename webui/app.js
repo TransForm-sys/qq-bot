@@ -161,7 +161,7 @@ function paintPills() {
   const model = c.models.default || "未配置";
   $("#pills").innerHTML = [
     `<span class="pill"><span class="dot ${online ? "ok" : "err"}"></span>${online ? "在线" : "离线"} ${fmtDur(b.uptimeMs)}</span>`,
-    `<span class="pill">接收 <b>${c.receive === "db" ? "DB 解密" : "通知中心"}</b></span>`,
+    `<span class="pill">接收 <b>${c.receive === "db" ? "DB 解密" : c.receive === "notify+full" ? "通知+全文" : "通知中心"}</b></span>`,
     `<span class="pill">模型 <b>${esc(model.length > 26 ? model.slice(0, 26) + "…" : model)}</b></span>`,
     `<span class="pill"><span class="dot ${keyReady ? "ok" : "warn"}"></span>${keyReady ? "Key 就绪" : "缺 API Key"}</span>`
   ].join("");
@@ -229,7 +229,7 @@ function viewOverview(view) {
           <span class="muted">PID ${b.pid} · 已运行 ${fmtDur(b.uptimeMs)}</span>
         </div>
         <div class="hero-sub">
-          <span>接收 <b>${c.receive === "db" ? "nt_msg 解密" : "通知中心 R3"}</b> 每 <b>${c.receiveIntervalMs}ms</b></span>
+          <span>接收 <b>${c.receive === "db" ? "nt_msg 解密" : c.receive === "notify+full" ? "通知+全文" : "通知中心 R3"}</b> 每 <b>${c.receiveIntervalMs}ms</b></span>
           <span>接收健康 <b>${(b.receiverHealth?.snapshotFailStreak || 0) > 0 ? `异常 ${b.receiverHealth.snapshotFailStreak}` : "正常"}</b></span>
           <span>默认模型 <b>${esc(c.models.default || "未配置")}</b></span>
           <span>厂商 <b>${enabledProviders}/${c.providers.length}</b></span>
@@ -496,6 +496,7 @@ function viewReply(view) {
   const c = S.state.config;
   const r = c.reply;
   const q = r.quietHours || { enabled: false, start: "23:30", end: "08:00" };
+  const ft = c.fullText || { threshold: 100, maxChars: 2000, idleMs: 5000, maxWaitMs: 30000, clickPoint: [0.5, 0.62] };
   view.innerHTML = `
     <div class="card">
       <div class="card-hd"><h3>账号与接收</h3><span class="sub">首次使用先填这里</span></div>
@@ -542,9 +543,48 @@ function viewReply(view) {
           <label>接收方式</label>
           <select class="select" id="f-receive">
             <option value="notify" ${c.receive === "notify" ? "selected" : ""}>通知中心（推荐，零注入）</option>
+            <option value="notify+full" ${c.receive === "notify+full" ? "selected" : ""}>通知中心 + 取全文（长消息回窗口复制）</option>
             <option value="db" ${c.receive === "db" ? "selected" : ""}>nt_msg.db 解密（需密钥）</option>
           </select>
-          <div class="hint">切换后接收器会自动重建</div>
+          <div class="hint">切换后接收器会自动重建；取全文会抢前台，参数在下面的「全文补齐」里调</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-hd"><h3>全文补齐</h3><span class="sub">只在「通知中心 + 取全文」下生效：通知被截断时回窗口复制整条</span></div>
+      <div class="panel-grid">
+        <div class="field">
+          <label>超过多少字才去取全文</label>
+          <div class="slider-row">
+            <input type="range" class="range" id="f-ft-thr" min="0" max="800" step="10" value="${ft.threshold}" data-out="f-ft-thr-v" />
+            <span class="num" id="f-ft-thr-v">${ft.threshold === 0 ? "总是取" : ft.threshold + " 字"}</span>
+          </div>
+          <div class="hint">QQ 通知正文上限约 128 字；设 0 = 每条都回窗口复制（最准，最慢）</div>
+        </div>
+        <div class="field">
+          <label>你空闲多久才去抢前台 <span class="dim tiny">（取全文同样要占窗口）</span></label>
+          <div class="slider-row">
+            <input type="range" class="range" id="f-ft-idle" min="0" max="120" step="5" value="${Math.round(ft.idleMs / 1000)}" data-out="f-ft-idle-v" />
+            <span class="num" id="f-ft-idle-v">${ft.idleMs === 0 ? "立刻" : Math.round(ft.idleMs / 1000) + " 秒"}</span>
+          </div>
+          <div class="hint">和发送共用一套空闲判定；等不到就按预览继续</div>
+        </div>
+        <div class="field">
+          <label>最多等多久就放弃补全</label>
+          <div class="slider-row">
+            <input type="range" class="range" id="f-ft-maxwait" min="0" max="120" step="5" value="${Math.round(ft.maxWaitMs / 1000)}" data-out="f-ft-maxwait-v" />
+            <span class="num" id="f-ft-maxwait-v">${ft.maxWaitMs === 0 ? "不限" : Math.round(ft.maxWaitMs / 1000) + " 秒"}</span>
+          </div>
+          <div class="hint">超时就用前 128 字继续，不会为了补全文把会话卡死</div>
+        </div>
+        <div class="field">
+          <label>一次最多保留多少字</label>
+          <div class="row">
+            <input class="input" type="number" id="f-ft-maxchars" value="${ft.maxChars}" min="200" max="20000" step="100" />
+            <span class="muted small">字</span>
+          </div>
+          <div class="hint">太长会和 historyTokens 打架，2000 左右够用</div>
         </div>
       </div>
     </div>
@@ -752,6 +792,12 @@ function viewReply(view) {
       storagePath: $("#f-storage").value.trim(),
       receive: $("#f-receive").value,
       receiveIntervalMs: Number($("#f-interval").value),
+      fullText: {
+        threshold: Number($("#f-ft-thr").value),
+        idleMs: Number($("#f-ft-idle").value) * 1000,
+        maxWaitMs: Number($("#f-ft-maxwait").value) * 1000,
+        maxChars: Number($("#f-ft-maxchars").value) || 2000
+      },
       search: {
         enabled: $("#f-search-on").checked,
         provider: $("#f-search-provider").value,
