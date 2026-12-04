@@ -3516,3 +3516,76 @@ v0.4.2 引入 `dead`（死信）与既有的 `uncertain`（发送中断、可能
 - 备份安全发布（`.previous` 保护、SHA-256/计数校验、磁盘检查、失败告警）；
 - 图片候选生命周期日志与清理；
 - 新增 13 项可靠性自动化回归测试（临时库，不碰生产数据）。
+
+---
+
+## 52. 2026-12-04 第二轮媒体队列修复（v0.4.6）：死锁 / 失败被去重误挡 / 合成消息未持久化 / `.previous` 自动回退
+
+### 52.1 根因（逐 Bug）
+
+1. **Promise 自等待死锁（P0）**：`enqueue` 在 `chain.then()` 的回调里 `await pumpMedia()`；而 `pumpMedia` 又执行 `chain = chain.then(...)`——新任务排在"正在执行的自己"之后，外层等内层、内层等外层，媒体队列永久卡死。
+   - 修复：调度拆分为公开 `pumpMedia()`（只把 `pumpMediaImpl()` 追加到 chain）与内部 `pumpMediaImpl()`（真正查询/认领/处理）；链内**禁止** await `pumpMedia`。入队在链外触发调度。每条链尾统一 catch 记录，单任务失败不影响后续。
+2. **识别失败被 seen 误挡（P0）**：旧顺序是"找到图 → `seenBase.set` + `markSeen` → describeImage"，识别失败抛错进入 retry 后，第二次执行被 seen 检查拦截 → 任务被当成功 done，图片实际从未识别。
+   - 修复：成功去重只在"describe 成功 + 合成事件可靠落库"之后写 `image_seen`；`claimIncomingImage` / `waitForImage` / 缩略图监视通道都移除了"派发前 markSeen"；用内存 `inFlightBase` 只做并发窗口防重复，失败允许真正重试。
+3. **合成消息未持久化就完成（P0）**：`dispatchSynthesized` 只调用不等待，`engine.handle` 异步写 inbox，媒体任务立即 done；崩溃则合成事件丢失且不再重试。
+   - 修复：`dispatchSynthesized` 改为 `await`；`engine.handle` 返回 `{persisted}`；合成事件带 `requirePersist: true`，MySQL 不可用时**不再降级回复**，直接返回 `persisted:false`，媒体任务进入 retry。成功时 inbox 唯一键保证同一媒体结果的合成事件不会重复创建（AI 回复幂等）。
+4. **备份中断后 `.previous` 不可发现（P1）**：恢复/演练只扫描 `bot-*.json`，正式文件缺失时即使 `.previous` 有效也报"无备份"。
+   - 修复：`latestBackup()` 扫描正式 `.json` / `.previous` / `.tmp`，逐个做 JSON 结构 + SHA-256 + counts 校验，按时间取最新有效候选；正式缺失/损坏自动回退 `.previous`（或完整 `.tmp`）。恢复结果记录实际使用的文件。
+5. **文件认领仅在内存（P1）**：重启后可能把同一文件再读给另一条消息。
+   - 修复：`media_jobs` 增加 `file_hash` / `claimed_at`；文件任务选定后持久化 `media_path + md5(内容或路径指纹) + claimed_at`；`recentFileClaims(10min)` 跨重启排除已被认领文件，保留多候选歧义不猜的规则。
+
+### 52.2 修复前后执行流程
+
+- **入队**：旧 `chain→await pump`（死锁）；新 `chain→写 media_jobs`，链外 `pumpMedia()`；pump 内部 `due → claim → process → done/retry/dead`。
+- **图片**：旧 `找图→markSeen→describe`；新 `找图→查成功 seen（跳过）→inFlight→describe→合成落库→markSeen→done`。
+- **合成消息**：旧 fire-and-forget；新 `await engine.handle → persisted===true` 才继续，否则 retry。
+- **备份候选**：旧只看正式文件；新 `正式/previous/tmp` 全量校验后择优，恢复演练使用实际候选并记录。
+
+### 52.3 数据库结构变更（兼容、可重复执行）
+
+- `media_jobs` 追加列（此前 v0.4.5 已有 `session_key/media_path/next_attempt_at`，本次新增 `file_hash/claimed_at`），全部 `ADD COLUMN` + 重复列错误忽略；
+- 启动映射：`processing→pending`（崩溃恢复）、旧 `failed→retry`；不动 inbox/outbox/memory/kv/image_seen 任何数据；不新增表；SQLite 迁移逻辑未改。
+
+### 52.4 测试（20 项，全部通过）
+
+新增覆盖：
+- 调度：13 个混合图片/文件任务连续入队不死锁；重复 `pumpMedia` 不会重复处理 done；单任务异常不阻塞后续；
+- 图片：**第一次 describe 失败不写 seen → retry → 第二次成功只派发一次并写 seen**；合成事件返回 `persisted:false` 时任务保持 retry、不写 seen；
+- 备份：`latestBackup` 在"仅 previous / 正式损坏 + previous / 正式+previous / 仅不完整 tmp"四种目录下的选择与回退；
+- 幂等：同一合成 inbox key 只插入一条；
+- 文件认领：`media_jobs.media_path/file_hash/claimed_at` 持久化并可查询。
+
+原有 13 项（媒体状态机/并发认领/退避死信、Outbox 死信分段、备份发布保护、恢复演练/篡改拒绝）继续通过；`tools/test-plain.mjs` ALL PASS。
+
+### 52.5 验收对照
+
+| 项 | 结果 |
+|---|---|
+| Promise 队列死锁 | ✅ 结构修复 + 13 任务混跑测试 |
+| 队列异常隔离 | ✅ 单任务失败不影响后续 |
+| 图片失败可重试 / 成功去重 | ✅ 见 52.1-2 |
+| 合成消息先落库 | ✅ `persisted` + `requirePersist` |
+| 合成消息幂等 | ✅ inbox 唯一键 |
+| 媒体恢复 / 原子认领 | ✅ 沿用 v0.4.5 状态机 |
+| 备份发布安全 / previous 发现 | ✅ 发布 + 候选校验回退 |
+| 文件归属安全 | ✅ 歧义丢弃 + 持久认领（跨重启） |
+| 文档 | ✅ README / RECOVERY / OFFLINE-RISKS / HANDOFF |
+
+### 52.6 未完成 / 需要实机验证
+
+- 插件同步死循环 Worker 隔离、128 字截断（与上轮相同，未做）；
+- 媒体 `dead` 仍无 WebUI 手动重试按钮（只有统计/告警）；
+- "MySQL 断线时 `requirePersist` 返回 persisted=false" 未做真断库自动化（临时库测试不模拟断连）；代码路径已实现，需人工演练；
+- 备份"rename 失败"仍未注入（tmp 写失败已注入；回滚路径为代码评审）；
+- 真实 QQ 图片 + 真实模型失败重试链路需在 Windows 实机手动验证（自动化只替换 describe/dispatch 钩子）；
+- WebUI 点击回归需浏览器手动验证。
+
+### 52.7 版本
+
+**v0.4.6**。Release Notes：
+- 修复媒体队列 Promise 自等待死锁（调度拆分 + 失败隔离）；
+- 图片成功去重改为"识别成功且合成事件落库后"才写 seen，失败可真正重试；
+- 合成事件改为持久化确认（`persisted`）后才完成媒体任务，MySQL 不可用时不降级回复；
+- 备份恢复候选自动包含 `.previous`/`.tmp` 并做 SHA-256/结构校验后择优；
+- 文件认领持久化到 media_jobs（跨重启）；
+- 可靠性测试扩展到 20 项（Windows VM 临时库实测全部通过）。

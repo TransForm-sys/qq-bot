@@ -126,6 +126,8 @@ const DDL = [
       media_type VARCHAR(16) NOT NULL,
       session_key VARCHAR(255) NULL,
       media_path TEXT NULL,
+      file_hash VARCHAR(64) NULL,
+      claimed_at BIGINT NOT NULL DEFAULT 0,
       status VARCHAR(16) NOT NULL DEFAULT 'pending',
       attempts INT NOT NULL DEFAULT 0,
       next_attempt_at BIGINT NOT NULL DEFAULT 0,
@@ -159,7 +161,9 @@ async function init() {
         "ALTER TABLE outbox ADD COLUMN sent_parts INT NOT NULL DEFAULT 0",
         "ALTER TABLE media_jobs ADD COLUMN session_key VARCHAR(255) NULL",
         "ALTER TABLE media_jobs ADD COLUMN media_path TEXT NULL",
-        "ALTER TABLE media_jobs ADD COLUMN next_attempt_at BIGINT NOT NULL DEFAULT 0"
+        "ALTER TABLE media_jobs ADD COLUMN next_attempt_at BIGINT NOT NULL DEFAULT 0",
+        "ALTER TABLE media_jobs ADD COLUMN file_hash VARCHAR(64) NULL",
+        "ALTER TABLE media_jobs ADD COLUMN claimed_at BIGINT NOT NULL DEFAULT 0"
     ]) {
         try {
             await pool.query(ddl);
@@ -1135,6 +1139,42 @@ export async function dueMediaJobs(now: number, limit = 10): Promise<Array<{ id:
             }
         }
         return out;
+    } catch {
+        return [];
+    }
+}
+
+// 文件认领持久化：媒体任务选了哪个文件、指纹是什么、何时认领。
+// 跨重启仍然有效（进程内 claimedFiles 只是缓存）。
+export async function claimMediaFile(jobId: number, filePath: string, fileHash: string): Promise<boolean> {
+    if (!jobId) return false;
+    try {
+        await ready();
+        const [info] = await pool.execute("UPDATE media_jobs SET media_path=?, file_hash=?, claimed_at=? WHERE id=?", [
+            String(filePath || ""),
+            String(fileHash || ""),
+            Date.now(),
+            jobId
+        ]);
+        return Number((info as any).affectedRows || 0) > 0;
+    } catch {
+        return false;
+    }
+}
+
+export async function recentFileClaims(sinceTs: number): Promise<Array<{ id: number; mediaPath: string; fileHash: string; claimedAt: number }>> {
+    try {
+        await ready();
+        const [rows] = await pool.execute(
+            "SELECT id, media_path, file_hash, claimed_at FROM media_jobs WHERE media_path IS NOT NULL AND media_path<>'' AND claimed_at>=? AND status IN ('pending','processing','retry','done')",
+            [sinceTs]
+        );
+        return (rows as any[]).map((r) => ({
+            id: Number(r.id),
+            mediaPath: String(r.media_path || ""),
+            fileHash: String(r.file_hash || ""),
+            claimedAt: Number(r.claimed_at || 0)
+        }));
     } catch {
         return [];
     }

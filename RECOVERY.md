@@ -122,6 +122,7 @@ powershell -File tools\ui-rect.ps1     # 必须输出 4 个数字，形如 245 2
 - `pending → processing → done`；失败按 15/30/60/120/300 秒退避，最多 5 次；超过 → `dead`；
 - 崩溃恢复：重启时 `processing` 自动改回 `pending`，不会丢任务；同一 `msg_key` 不会重复处理；
 - 认领用数据库条件更新（`UPDATE ... WHERE status IN ('pending','retry')`），两个执行器不会同时处理同一任务；
+- **图片去重只记"成功"**：识别失败不会写 `image_seen`，所以会真正重新识别；合成事件必须可靠落库后任务才算 `done`；
 - WebUI「发送队列」页顶部可看 `pending/processing/retry/dead/今日完成`；`guard` 出现 `guard-media-dead` 说明有永久失败的任务；
 - `dead` 不会自动恢复：先看 `last_error` 判断原因（模型不可用 / 文件已删除 / 关联歧义），需要时人工把该行改回 `pending` 并清零 `attempts`（或删除记录）；
 - 图片归属有歧义（多个会话同时活跃 / 多个文件相近）时会主动丢弃并记录原因，优先保证不串会话。
@@ -130,9 +131,9 @@ powershell -File tools\ui-rect.ps1     # 必须输出 4 个数字，形如 245 2
 
 - 备份发布流程：写 `bot-YYYY-MM-DD.json.tmp` → 校验 JSON/SHA-256/表与行数 → 旧文件改名 `.previous` → `.tmp` 原子改名为正式文件；
 - 任一步失败都会保留旧文件（或 `.previous`），并告警 `backup-failed`；不会出现“旧备份被删、新备份没生成”；
-- 当天的 `.previous` 就是上一份有效备份；需要回滚时优先用它；
+- 当天的 `.previous` 就是上一份有效备份；**恢复演练会自动在正式 `.json` / `.previous` / `.tmp` 里挑选最新且校验通过的候选**，正式文件缺失/损坏时会自动回退，不需要手工改文件名；
 - 每周自动恢复演练结果在 `/api/state` 的 `restoreLast` / 日报里；手动执行：`node tools\restore-test.mjs`；
-- 可靠性回归：`npm run test:reliability`（需要 `MYSQL_ROOT_PASSWORD` 与 `QQBOT_DB_PASSWORD`，只建临时库并自动清理）。
+- 可靠性回归：`npm run test:reliability`（20 项；需要 `MYSQL_ROOT_PASSWORD` 与 `QQBOT_DB_PASSWORD`，只建临时库并自动清理）。
 
 ---
 

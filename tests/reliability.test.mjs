@@ -43,6 +43,8 @@ if (!enabled) {
 
     const db = await import("../src/db.ts");
     const restore = await import("../src/restore.ts");
+    process.env.QQBOT_TEST_MEDIA = "1";
+    const media = await import("../src/media.ts");
     const raw = await createConnection({ host: HOST, port: PORT, user: DB_USER, password: DB_PASS, database: TEST_DB, allowPublicKeyRetrieval: true });
     await db.preflight();
 
@@ -200,5 +202,153 @@ if (!enabled) {
         const r = await restore.runRestoreTest({ file: bad, targetDb: RESTORE_DB });
         assert.equal(r.ok, false);
         assert.equal(r.detail, "sha256-mismatch");
+    });
+
+    // ---------------- 媒体调度 / 重试 / 去重（v0.4.6 修复回归） ----------------
+    const waitFor = async (fn, timeout = 8000, step = 100) => {
+        const t0 = Date.now();
+        for (;;) {
+            if (await fn()) return;
+            if (Date.now() - t0 > timeout) throw new Error("waitFor timeout");
+            await new Promise((r) => setTimeout(r, step));
+        }
+    };
+    const jobRow = async (id) => {
+        const [rows] = await raw.execute("SELECT * FROM media_jobs WHERE id=?", [id]);
+        return rows[0];
+    };
+
+    test("media scheduler: mixed enqueues do not deadlock, repeated pump safe", async () => {
+        const processed = [];
+        media.__setTestProcessor(async (job) => {
+            processed.push(job.id);
+        });
+        media.setDispatch(async () => ({ persisted: true }));
+        for (let i = 0; i < 10; i++) {
+            media.enqueueImage({ msgId: "SCHED-" + i, kind: "private", peerUin: "u1", imagePath: `C:/tmp/sched-${i}_0.png` }, async () => ({ persisted: true }));
+        }
+        for (let i = 0; i < 3; i++) {
+            media.enqueueFile({ msgId: "SCHEDF-" + i, kind: "private", peerUin: "u1", text: "[文件]" }, async () => ({ persisted: true }));
+        }
+        await waitFor(async () => {
+            const [c] = await raw.query("SELECT COUNT(*) c FROM media_jobs WHERE msg_key LIKE 'SCHED%' AND status='done'");
+            return Number(c[0].c) >= 13;
+        });
+        const before = processed.length;
+        await media.pumpMedia();
+        await media.pumpMedia();
+        await new Promise((r) => setTimeout(r, 200));
+        assert.equal(processed.length, before, "done jobs must not be processed again");
+    });
+
+    test("media scheduler: one failing job does not block the rest", async () => {
+        media.__setTestProcessor(async (job) => {
+            if (job.evt.forceFail) throw new Error("forced-fail");
+        });
+        media.enqueueImage({ msgId: "FAIL-1", kind: "private", peerUin: "u1", forceFail: true }, async () => ({ persisted: true }));
+        media.enqueueImage({ msgId: "FAIL-2", kind: "private", peerUin: "u1" }, async () => ({ persisted: true }));
+        media.enqueueImage({ msgId: "FAIL-3", kind: "private", peerUin: "u1" }, async () => ({ persisted: true }));
+        await waitFor(async () => {
+            const [rows] = await raw.query("SELECT msg_key,status FROM media_jobs WHERE msg_key IN ('FAIL-1','FAIL-2','FAIL-3')");
+            const m = Object.fromEntries(rows.map((r) => [r.msg_key, r.status]));
+            return m["FAIL-2"] === "done" && m["FAIL-3"] === "done" && m["FAIL-1"] === "retry";
+        });
+        // 防止它干扰后续测试的 pump
+        await raw.execute("UPDATE media_jobs SET status='dead', next_attempt_at=0 WHERE msg_key='FAIL-1'");
+    });
+
+    test("image: failed describe does not mark seen; retry succeeds once", async () => {
+        media.__setTestProcessor(null);
+        let calls = 0;
+        media.__setDescribeForTest(async () => {
+            calls += 1;
+            if (calls === 1) throw new Error("describe-boom");
+            return "测试画面";
+        });
+        const dispatched = [];
+        const dispatchStub = async (evt) => {
+            dispatched.push(evt);
+            return { persisted: true };
+        };
+        media.setDispatch(dispatchStub);
+        const evt = { msgId: "IMG-RETRY", kind: "private", peerUin: "u1", imagePath: "C:/tmp/retryimg_0.png", time: Date.now() };
+        media.enqueueImage(evt, dispatchStub);
+        let id = 0;
+        await waitFor(async () => {
+            const [j] = await raw.query("SELECT id FROM media_jobs WHERE msg_key='IMG-RETRY'");
+            if (!j[0]) return false;
+            id = Number(j[0].id);
+            return true;
+        });
+        await waitFor(async () => (await jobRow(id)).status === "retry");
+        assert.equal(await db.seenGet("retryimg"), 0, "failed describe must NOT mark seen");
+        assert.equal(dispatched.length, 0);
+        await raw.execute("UPDATE media_jobs SET next_attempt_at=0 WHERE id=?", [id]);
+        await media.pumpMedia();
+        await waitFor(async () => (await jobRow(id)).status === "done");
+        assert.equal(dispatched.length, 1);
+        assert.ok((await db.seenGet("retryimg")) > 0, "success marks seen");
+    });
+
+    test("image: dispatch not persisted -> retry, not done", async () => {
+        media.__setTestProcessor(null);
+        media.__setDescribeForTest(async () => "画面");
+        let allow = false;
+        const dispatchStub = async () => ({ persisted: allow });
+        media.setDispatch(dispatchStub);
+        const evt = { msgId: "IMG-PERSIST", kind: "private", peerUin: "u1", imagePath: "C:/tmp/persistimg_0.png", time: Date.now() };
+        media.enqueueImage(evt, dispatchStub);
+        let id = 0;
+        await waitFor(async () => {
+            const [j] = await raw.query("SELECT id FROM media_jobs WHERE msg_key='IMG-PERSIST'");
+            if (!j[0]) return false;
+            id = Number(j[0].id);
+            return true;
+        });
+        await waitFor(async () => (await jobRow(id)).status === "retry");
+        assert.equal(await db.seenGet("persistimg"), 0);
+        allow = true;
+        await raw.execute("UPDATE media_jobs SET next_attempt_at=0 WHERE id=?", [id]);
+        await media.pumpMedia();
+        await waitFor(async () => (await jobRow(id)).status === "done");
+        assert.ok((await db.seenGet("persistimg")) > 0);
+    });
+
+    test("backup discovery: previous fallback + validation", async () => {
+        const dir = path.join(TMP_DIR, "discover");
+        fs.mkdirSync(dir, { recursive: true });
+        const validText = fs.readFileSync(path.join(TMP_DIR, "bot-2099-01-03.json"), "utf8");
+        // 1) 只有 .previous 有效
+        fs.writeFileSync(path.join(dir, "bot-2099-02-01.json.previous"), validText);
+        assert.ok(restore.latestBackup(dir)?.endsWith(".previous"));
+        // 2) 正式损坏 + previous 有效
+        fs.writeFileSync(path.join(dir, "bot-2099-02-01.json"), "{broken");
+        assert.ok(restore.latestBackup(dir)?.endsWith(".previous"));
+        // 3) 正式有效 + previous 有效 -> 优先正式
+        fs.writeFileSync(path.join(dir, "bot-2099-02-01.json"), validText);
+        assert.ok(restore.latestBackup(dir)?.endsWith("bot-2099-02-01.json"));
+        // 4) 只有不完整 tmp -> 没有可用备份
+        const dir2 = path.join(TMP_DIR, "discover-tmp");
+        fs.mkdirSync(dir2, { recursive: true });
+        fs.writeFileSync(path.join(dir2, "bot-2099-02-02.json.tmp"), "{partial");
+        assert.equal(restore.latestBackup(dir2), null);
+    });
+
+    test("db: synthesized inbox key is idempotent", async () => {
+        const a = await db.enqueueInbox({ msgId: "SYN-1", text: "x" }, "SYN-1", now() + 60000);
+        const b = await db.enqueueInbox({ msgId: "SYN-1", text: "x" }, "SYN-1", now() + 60000);
+        assert.equal(a.inserted, true);
+        assert.equal(b.inserted, false);
+        assert.equal(a.id, b.id);
+    });
+
+    test("file claim persists in media_jobs (survives process restart)", async () => {
+        const job = await db.addMediaJob({ msgId: "FCLAIM-1", text: "[文件]" }, "FCLAIM-1", "file", "p-u1");
+        assert.equal(await db.claimMediaFile(job.id, "C:/files/a.pdf", "deadbeef"), true);
+        const claims = await db.recentFileClaims(now() - 60000);
+        const hit = claims.find((c) => c.id === job.id);
+        assert.ok(hit);
+        assert.equal(hit.mediaPath, "C:/files/a.pdf");
+        assert.equal(hit.fileHash, "deadbeef");
     });
 }

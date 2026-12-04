@@ -24,6 +24,8 @@ const GRACE_MS = 8000;
 // 候选生命周期：首次发现 -> 关联/派发 -> 终态（派发/丢弃/过期）。
 // 只用于日志与内存上限；真正的去重在 image_seen / media_jobs。
 const candidates = new Map(); // base -> { firstSeen, lastSeen }
+// 已派发（本通道防重复派发；成功去重由媒体队列写 image_seen，失败由任务重试）
+const dispatched = new Map(); // base -> ts
 function noteCandidate(base) {
     const now = Date.now();
     const c = candidates.get(base);
@@ -44,6 +46,7 @@ function pruneCandidates() {
             console.log(`[img-watch] 候选 ${base.slice(0, 10)} 过期（未派发，超过扫描窗口 2 倍）`);
         }
     }
+    for (const [base, t] of dispatched) if (t < cutoff) dispatched.delete(base);
 }
 
 export function startImageWatcher(cfgLive, onEvent) {
@@ -82,9 +85,10 @@ export function startImageWatcher(cfgLive, onEvent) {
                 if (now - row.mtime < GRACE_MS) continue; // 让通知通道先认领（它带配文、更准）
                 noteCandidate(row.base);
                 if (await isSeen(row.base)) {
-                    dropCandidate(row.base, "已由通知通道处理");
+                    dropCandidate(row.base, "已成功处理");
                     continue;
                 }
+                if (dispatched.has(row.base)) continue; // 已派发过，等待媒体任务自己重试/完成
 
                 // 优先用"最近的会话"；但近期同时活跃多个会话时，归属不可靠。
                 // 宁可丢图，也不能把图片描述发到错误的聊天窗口（GPT 评审建议，见 HANDOFF 47）：
@@ -109,7 +113,8 @@ export function startImageWatcher(cfgLive, onEvent) {
                     continue;
                 }
 
-                await markSeen(row.base);
+                // 不再在派发前 markSeen：识别失败必须能重试；成功由媒体队列在合成事件落库后标记
+                dispatched.set(row.base, Date.now());
                 console.log(
                     `[img-watch] 新图片 ${row.name}（${Math.round(row.size / 1024)}KB）-> ${
                         ref.kind === "group" ? ref.groupName : ref.peerName

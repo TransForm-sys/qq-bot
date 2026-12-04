@@ -133,11 +133,12 @@ export function recentThumbs(uin, atMs, windowMs = 20000) {
     return Array.from(byBase.values()).sort((a, b) => b.mtime - a.mtime);
 }
 
-// 认领一张图片：找到就标记为已用，返回本地路径；找不到返回 null。
+// 认领一张图片：找到就返回本地路径；找不到返回 null。
+// 注意：这里不再 markSeen —— "看见文件"不等于"识别成功"；成功去重由媒体队列在
+// 合成事件可靠持久化之后统一写入（否则识别失败会被永远挡住，重试形同虚设）。
 export function claimIncomingImage(uin, atMs, windowMs = 20000) {
     for (const row of recentThumbs(uin, atMs, windowMs)) {
         if (isSeen(row.base)) continue;
-        markSeen(row.base);
         return row.path;
     }
     return null;
@@ -205,7 +206,6 @@ export async function waitForImage(uin, atMs, tries = 4) {
     if (row) {
         const seenAt = (await db.seenGet(row.base)) * 1000;
         if (Date.now() - seenAt > 30000 && Date.now() - row.mtime < 2 * 3600 * 1000) {
-            await markSeen(row.base);
             return row.path;
         }
     }

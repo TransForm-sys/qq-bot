@@ -14,16 +14,60 @@ const TABLES = ["inbox", "outbox", "meta", "memory", "kv", "image_seen", "media_
 const ID_TABLES = new Set(["inbox", "outbox", "memory", "media_jobs"]);
 let running = false;
 
-export function latestBackup(): string | null {
+// 备份候选：正式 .json / .previous / .tmp。必须通过 SHA-256 + 结构校验才算有效。
+// 这样即使备份发布在"旧文件已改名 .previous、新文件尚未就位"时进程退出，
+// 下一次恢复演练也能自动发现并回退到 .previous（而不是报"没有备份"）。
+const CAND_RE = /^bot-\d{4}-\d{2}-\d{2}\.json(\.previous|\.tmp)?$/;
+
+function readValidBackup(file: string): any | null {
     try {
-        const files = fs.readdirSync(BACKUP_DIR).filter((f) => /^bot-\d{4}-\d{2}-\d{2}\.json$/.test(f)).sort();
-        return files.length ? path.join(BACKUP_DIR, files[files.length - 1]) : null;
+        const payload = JSON.parse(fs.readFileSync(file, "utf8"));
+        if (!payload || typeof payload !== "object" || !payload.tables || typeof payload.tables !== "object") return null;
+        if (payload.sha256) {
+            const h = crypto.createHash("sha256").update(JSON.stringify(payload.tables)).digest("hex");
+            if (h !== payload.sha256) {
+                console.log(`[restore] 候选无效（sha256 不符）：${path.basename(file)}`);
+                return null;
+            }
+        }
+        if (payload.counts) {
+            for (const [t, n] of Object.entries(payload.counts)) {
+                const rows = payload.tables[t];
+                if (Array.isArray(rows) && Number(n) !== rows.length) {
+                    console.log(`[restore] 候选无效（计数不符 ${t}）：${path.basename(file)}`);
+                    return null;
+                }
+            }
+        }
+        return payload;
+    } catch {
+        console.log(`[restore] 候选无效（无法解析）：${path.basename(file)}`);
+        return null;
+    }
+}
+
+export function latestBackup(dir = BACKUP_DIR): string | null {
+    try {
+        const names = fs.readdirSync(dir).filter((f) => CAND_RE.test(f));
+        const valid: Array<{ file: string; at: number; rank: number }> = [];
+        for (const n of names) {
+            const full = path.join(dir, n);
+            const payload = readValidBackup(full);
+            if (!payload) continue;
+            const rank = n.endsWith(".previous") ? 1 : n.endsWith(".tmp") ? 2 : 0;
+            valid.push({ file: full, at: Number(payload.at || 0) || fs.statSync(full).mtimeMs, rank });
+        }
+        if (!valid.length) return null;
+        valid.sort((a, b) => b.at - a.at || a.rank - b.rank);
+        const pick = valid[0];
+        if (pick.rank !== 0) console.log(`[restore] 正式备份不可用，回退使用 ${path.basename(pick.file)}`);
+        return pick.file;
     } catch {
         return null;
     }
 }
 
-export async function runRestoreTest(opts: { file?: string; targetDb?: string } = {}): Promise<{
+export async function runRestoreTest(opts: { file?: string; targetDb?: string; dir?: string } = {}): Promise<{
     ok: boolean;
     file?: string;
     detail?: string;
@@ -32,7 +76,7 @@ export async function runRestoreTest(opts: { file?: string; targetDb?: string } 
     if (running) return { ok: false, detail: "busy" };
     running = true;
     try {
-        const file = opts.file || latestBackup();
+        const file = opts.file || latestBackup(opts.dir || BACKUP_DIR);
         if (!file) {
             runtime.action("restore-test", false, "没有备份文件");
             return { ok: false, detail: "no-backup" };

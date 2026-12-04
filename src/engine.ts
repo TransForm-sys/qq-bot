@@ -347,9 +347,16 @@ export function createEngine() {
             const ins = await db.enqueueInbox(evt, key, expiresAt);
             if (!ins.inserted && !ins.error) {
                 runtime.skip("db-dupe");
-                return Promise.resolve();
+                return { persisted: true, duplicate: true };
             }
-            // MySQL 不可用：降级为"不落库但仍处理"——去重/重试/审计暂时缺失，聊天不能停
+            // MySQL 不可用：
+            //   * 普通消息 -> 降级继续处理（聊天不能停）
+            //   * 媒体合成事件（requirePersist）-> 绝不能"没落库就回复"，返回 persisted:false
+            //     让媒体任务进入 retry，等数据库恢复后再派发（不重复、不丢失）
+            if (ins.error && evt.requirePersist) {
+                runtime.alert("db-down", "error", "MySQL 不可用：媒体合成消息未落库，已推迟派发（任务会重试）");
+                return { persisted: false, reason: "db-down" };
+            }
             if (ins.error) runtime.alert("db-down", "error", "MySQL 不可用：消息未落库（已降级直接处理，恢复后自动继续落库）");
             else if (runtime.hasAlert("db-down")) runtime.clearAlert("db-down");
             const inboxId = ins.id || 0;
@@ -360,6 +367,7 @@ export function createEngine() {
                         await process(evt);
                         if (retrySignal) await db.rescheduleOrExpire(inboxId, retrySignal.error);
                         else if (inboxId) await db.markInbox(inboxId, "done");
+                        return { persisted: true, processed: true };
                     } catch (e) {
                         if (inboxId) await db.markInbox(inboxId, "failed", String((e as any)?.message || e));
                         throw e;
@@ -372,6 +380,8 @@ export function createEngine() {
                 .catch((e) => {
                     runtime.error("engine", e);
                     record({ dir: "engine-error", error: String(e) });
+                    // inbox 已持久化，只是本条处理失败（重试由 inbox 状态机负责）
+                    return { persisted: true, processed: false, error: String(e).slice(0, 200) };
                 });
             chain = job;
             return job;

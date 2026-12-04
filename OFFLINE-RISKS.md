@@ -112,6 +112,10 @@
 | R-81 | nvm 切换 node 版本 | 🔴 `node:sqlite` / TS strip 行为变 | ❌ | 锁定版本 |
 | R-82 | 图片/文件处理连续失败 | 🟠 任务卡住 / 丢图 | ✅ 已实现：`media_jobs` 指数退避重试 5 次→`dead`；`guard-media-dead` 告警；崩溃恢复 `processing→pending`；原子认领防并发 | 看 WebUI 发送队列页统计 / 日志 |
 | R-83 | 备份替换过程中断 | 🔴 旧备份被删、新备份未就位 | ✅ 已实现：`.tmp` 写后校验 → 旧文件转 `.previous` → 原子改名；失败保留旧文件并告警 `backup-failed` | 使用 `.previous` 或旧备份 |
+| R-84 | 媒体队列 Promise 自等待死锁 | 🔴 入队后永久卡住 | ✅ 已实现：公开 `pumpMedia` 只追加内部实现，链内禁止 await 它；20 项测试含 13 任务混跑/重复泵 | 重启进程 |
+| R-85 | 图片识别失败被 seen 误挡 | 🔴 重试被跳过、任务假装完成 | ✅ 已实现：识别失败不写 `image_seen`；合成事件可靠持久化后才记成功去重 | 无需操作，任务自动重试 |
+| R-86 | 合成消息未落库就完成媒体任务 | 🔴 丢回复且不重试 | ✅ 已实现：`requirePersist` + `engine.handle` 返回 `persisted`；未持久化则媒体任务 retry | 无需操作 |
+| R-87 | 备份中断后找不到 `.previous` | 🔴 有旧备份却报"无备份" | ✅ 已实现：`latestBackup` 校验正式/`.previous`/`.tmp` 并回退最新有效候选 | 自动；也可手动指定 |
 
 ## 6. 配置层
 
