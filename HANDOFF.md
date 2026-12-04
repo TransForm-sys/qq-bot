@@ -3607,10 +3607,13 @@ v0.4.2 引入 `dead`（死信）与既有的 `uncertain`（发送中断、可能
 - 结果：`total=9, named=1, maxLen=2` —— **QQ 当前版本没有暴露可用的无头文本树，UIA 读不到聊天气泡**。2a 不可行（除非 QQ 后续开放 accessibility）。
 - 未改发送/接收架构；实验后窗口已最小化。
 
-### 53.3 实验 2b（待做）：toast payload 实际长度
+### 53.3 实验 2b：toast payload 实际长度（已完成）
 
-- 已准备 `inspect-toast.mjs`：只读拷贝 wpndatabase，列出最近 QQ 通知 payload 中所有 `<text>` 节点的长度。
-- 当前库里只有两条历史通知（最长 58 字），**缺少 >200 字样本**；需要用户从主号发一条 200 字以上消息后再跑，确认是否真的截在 ~128 字、payload 里是否另有全文。
+- 方法：`toast-watch.mjs` 只读监听 wpndatabase 5 分钟（1s 轮询），捕捉第一条正文 ≥100 字符的 QQ 通知并保存 payload 结构。
+- 结果（通知 Id=55，HandlerId=180）：payload 817 字节；`<text>` 节点 **2 个：长度 9（标题）+ 128（正文）**；正文头 "A modern magazine cover illustration fea…"、尾 "…eaching her waist with softly curled end"，与 inbox `toast-55` 收到的内容完全一致（`textLen=128`，已 done）。
+- payload 结构：标签 `toast / visual / binding / text / image / audio`；属性含 `launch / subcmd / peerUid / peerUin / peerName / chatType / fuin / windowName / scene / activationType / template / hint-maxLines / placement / hint-crop / src / silent` —— **没有任何隐藏的全文字段**；`hint-maxLines/hint-crop` 说明 QQ 生成 toast 时已按模板裁剪。
+- 上一条 Id=54 被清理，大概率是实验 2a 打开会话/点掉通知导致；监听任务在 Id=55 到达后 1 秒内成功抓取。
+- **结论**：Windows toast 路径拿不到全文；取全文只剩「截图最后一条气泡 + 视觉模型转写」（会截到聊天上下文、上传云端模型）或 nt_msg 解密（不推荐）两条路。
 
 ### 53.4 后续候选（未实现）
 
