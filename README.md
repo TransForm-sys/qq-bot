@@ -211,7 +211,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\install-autostart.ps1
     "sendIdleMs": 45000,        // 你 45 秒没碰键鼠才允许抢前台发送（VM 里自动放行）
     "sendMaxWaitMs": 600000,    // 最多等 10 分钟，超时强行发
     "autoBindWindow": true,     // 改分辨率/QQ 重启后 PID 变了：自动找主窗口并重绑
-    "autoParkVisible": true     // 窗口被意外摆回前台时自动收回（前台时 QQ 不弹通知）
+    "autoParkVisible": true,    // 窗口被意外摆回前台时自动收回（前台时 QQ 不弹通知）
+    "truncationHint": true      // 疑似被 128 字 toast 截断时，提示模型不要瞎猜、请对方分两条发
   },
   "models": { "default": "deepseek/deepseek-flash", "temperature": 0.8, "maxTokens": 512, "historyTokens": 3000 },
   "providers": [ { "id": "deepseek", "kind": "openai", "baseURL": "https://api.deepseek.com/v1", "apiKey": "sk-...", "models": ["deepseek-flash"] } ],
@@ -309,7 +310,7 @@ HANDOFF.md            开发全过程记录（踩坑日记，最有信息量的�
 1. **独占桌面**：发送要抢前台、移动鼠标、模拟按键。机器人运行的这台机器不能同时给人用。用虚拟机最省心。
 2. **必须最小化窗口**：QQ 窗口在前台或已隐藏时**不会**产生系统通知，机器人就收不到消息。
 3. **必须跑在交互式会话（session 1）**：服务 / SSH / session 0 里看不到桌面窗口、`SendInput` 无效；用登录后启动或交互式计划任务。
-4. **长消息会被截断**：Windows toast 正文被 QQ 截到约 **128 字**（`previewOnly=true`）。短消息正常；超长消息目前只能拿到前 128 字（"取全文 R1/R36"尚未实现）。
+4. **长消息会被截断**：Windows toast 正文被 QQ 截到约 **128 字**。短消息正常；超长消息只能拿到前 128 字。已做**疑似截断提示**（`reply.truncationHint`，默认开）：当正文较长且句子明显中断时，提示模型不要猜测缺失内容、请对方分两条发。UI Automation 实测读不到 QQ 聊天气泡（无障碍树不可用）；"截图+视觉转写"是后续候选，目前未实现。
 5. **QQ 版本敏感**：窗口结构、控件名、toast 格式都可能随版本变。出问题先跑 `doctor.ps1`，再对照 `HANDOFF.md`。
 6. **不要手动最大化 QQ 窗口再离开**：watchdog 会在几分钟内重新最小化，这期间发送可能失败。
 7. **图片有边界**：多人同时发图可能串会话；表情走 `Emoji` 目录；"图里套图"只能看到文字。

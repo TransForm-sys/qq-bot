@@ -13,6 +13,7 @@ import { noteInbound } from "./inbound-context.ts";
 import { runWebTool, webTools } from "./websearch.ts";
 import { plainParts, toPlain } from "./plain.ts";
 import * as db from "./db.ts";
+import { suspectTruncated, TRUNCATION_NOTE } from "./text.ts";
 
 const log = fs.createWriteStream(path.join(ROOT, "data", "bot.jsonl"), { flags: "a" });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -237,7 +238,14 @@ export function createEngine() {
         const searchOn = cfg.search?.enabled !== false;
 
         let messages = [
-            { role: "system", content: searchOn ? persona() + "\n\n" + SEARCH_NOTE : persona() },
+            {
+                role: "system",
+                content:
+                    persona() +
+                    (searchOn ? "\n\n" + SEARCH_NOTE : "") +
+                    // 疑似被 128 字 toast 预览截断时，给模型一个"不要瞎猜"的提示（不改收到的内容）
+                    (cfg.reply?.truncationHint !== false && suspectTruncated(evt.text) ? "\n\n" + TRUNCATION_NOTE : "")
+            },
             ...prior,
             { role: "user", content: userLine }
         ];

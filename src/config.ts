@@ -36,7 +36,9 @@ export const DEFAULT_CONFIG = {
         // 窗口自愈：改分辨率 / QQ 重启后 PID 会变，自动扫描 QQ 主窗口并重绑（不点鼠标）；
         // 窗口被意外摆回前台时每 60s 巡检会自动收回（QQ 只有最小化/后台时才弹通知）。
         autoBindWindow: true,
-        autoParkVisible: true
+        autoParkVisible: true,
+        // 疑似被 128 字 toast 预览截断时，给模型的系统提示（只影响回复措辞，不改收到的内容）
+        truncationHint: true
     },
     models: {
         default: "",
